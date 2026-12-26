@@ -3,82 +3,91 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width">
-  <title>VidGrab downloads</title>
+  <title>VidGrab</title>
   <link rel="icon" href="../icons/icon.svg">
+  <link rel="stylesheet" href="../ui.css">
   <link rel="stylesheet" href="manager.css">
 </head>
 <body>
-  <header class="toolbar">
-    <button id="a-resume" type="button">Resume</button>
-    <button id="a-pause" type="button">Pause</button>
-    <button id="a-cancel" type="button">Cancel</button>
-    <span class="gap"></span>
-    <button id="a-open" type="button">Open</button>
-    <button id="a-folder" type="button">Show in folder</button>
-    <span class="gap"></span>
-    <button id="a-remove" type="button" title="Takes it off this list. A finished file stays on disk.">Remove</button>
-    <span class="fill"></span>
-    <button id="a-clear" type="button" title="Takes finished, failed and canceled downloads off this list. Files stay on disk.">Clear finished</button>
-  </header>
-
-  <div class="body">
-    <nav id="filters" aria-label="Filter">
-      <button type="button" data-f="all">All <b></b></button>
-      <button type="button" data-f="active">Downloading <b></b></button>
-      <button type="button" data-f="paused">Paused <b></b></button>
-      <button type="button" data-f="done">Finished <b></b></button>
-      <button type="button" data-f="failed">Failed <b></b></button>
+  <aside>
+    <div class="brand"><img src="../icons/icon.svg" alt="" width="24" height="24"><strong>VidGrab</strong></div>
+    <nav id="nav" aria-label="Sections">
+      <button type="button" data-f="all" data-icon="download"><span>All downloads</span><b></b></button>
+      <button type="button" data-f="active" data-icon="play"><span>In progress</span><b></b></button>
+      <button type="button" data-f="done" data-icon="check"><span>Finished</span><b></b></button>
+      <button type="button" data-f="failed" data-icon="alert"><span>Failed</span><b></b></button>
+      <hr>
+      <button type="button" data-f="settings" data-icon="gear"><span>Settings</span></button>
     </nav>
+    <p id="version" class="dim"></p>
+  </aside>
 
-    <main>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr><th class="c-name">File</th><th class="c-size">Size</th><th class="c-prog">Status</th>
-                <th class="c-speed">Speed</th><th class="c-eta">Time left</th><th class="c-date">Added</th></tr>
-          </thead>
-          <tbody id="rows"></tbody>
-        </table>
-        <p id="empty" hidden></p>
-      </div>
+  <main>
+    <section id="setup" class="notice" hidden>
+      <h2>The helper program is not running</h2>
+      <p id="setup-msg"></p>
+      <p>Run Setup.bat (Chrome) or python native/install_host.py (Firefox, Zen) from the VidGrab folder, then restart the browser.</p>
+    </section>
 
-      <section id="detail" hidden aria-label="Selected download">
-        <div class="d-top">
-          <div id="d-thumb"></div>
-          <div class="d-head">
-            <h1 id="d-title"></h1>
-            <p id="d-status"></p>
-            <button id="d-report" type="button" hidden>Copy error report</button>
-            <p id="d-note" hidden></p>
-            <p id="d-list" hidden>
-              <span id="d-list-text"></span>
-              <button type="button" data-how="pause">Pause list</button>
-              <button type="button" data-how="resume">Resume list</button>
-              <button type="button" data-how="cancel">Cancel list</button>
-            </p>
-          </div>
-        </div>
-        <div class="bar big"><i id="d-bar"></i></div>
-        <div class="d-grid">
-          <dl>
-            <dt>Downloaded</dt><dd id="d-done"></dd>
-            <dt>Speed</dt><dd id="d-speed"></dd>
-            <dt>Time left</dt><dd id="d-eta"></dd>
-            <dt>Format</dt><dd id="d-format"></dd>
-            <dt>Saved to</dt><dd id="d-path"></dd>
-            <dt>From</dt><dd><a id="d-url" target="_blank" rel="noreferrer"></a></dd>
-          </dl>
-          <figure id="d-graph">
-            <svg viewBox="0 0 240 90" preserveAspectRatio="none" aria-hidden="true">
-              <path id="g-area"/><path id="g-line"/>
-            </svg>
-            <figcaption id="g-cap"></figcaption>
-          </figure>
-        </div>
-      </section>
-    </main>
-  </div>
-  <p id="toast" role="alert" hidden></p>
+    <section id="downloads">
+      <header>
+        <div><h1 id="heading"></h1><p id="summary" class="dim"></p></div>
+        <button id="pause-all" class="btn" type="button" data-icon="pause">Pause all</button>
+        <button id="resume-all" class="btn" type="button" data-icon="play">Resume all</button>
+        <button id="clear" class="btn" type="button" title="Takes them off this list. The files stay where they are.">Clear finished</button>
+      </header>
+      <div id="rows"></div>
+      <div id="empty" hidden><h2></h2><p class="dim"></p></div>
+    </section>
+
+    <section id="settings" hidden>
+      <header><div><h1>Settings</h1><p class="dim">Changes are saved as you make them.</p></div></header>
+
+      <h2>Downloads</h2>
+      <div class="set"><label for="s-quality">Quality of one-click downloads<small>For the left half of the button on videos.</small></label>
+        <select id="s-quality">
+          <option value="best">Best available</option><option value="2160">2160p (4K)</option><option value="1440">1440p</option>
+          <option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p</option>
+        </select></div>
+      <div class="set"><label for="s-bitrate">MP3 quality</label>
+        <select id="s-bitrate"><option value="320">320 kbps</option><option value="192">192 kbps</option><option value="128">128 kbps</option></select></div>
+      <div class="set wide"><label for="s-dir">Save to</label>
+        <div class="path"><input type="text" id="s-dir" spellcheck="false"><button id="s-pick" class="btn" type="button" data-icon="folder">Choose</button></div></div>
+      <div class="set"><label for="s-manager">Open this window when a download starts</label><input type="checkbox" class="switch" id="s-manager"></div>
+      <div class="set"><label for="s-notify">Notify me when a download finishes</label><input type="checkbox" class="switch" id="s-notify"></div>
+
+      <h2>Subtitles</h2>
+      <div class="set"><label for="s-subs">Language<small>Added to the video when the site has it.</small></label><select id="s-subs"></select></div>
+      <div class="set"><label for="s-srt">Save an .srt file as well<small>For TVs that ignore subtitles inside the video.</small></label><input type="checkbox" class="switch" id="s-srt"></div>
+
+      <h2>Button on videos</h2>
+      <div class="set"><label for="s-overlay">Show it when I point at a video</label><input type="checkbox" class="switch" id="s-overlay"></div>
+      <div class="set"><label for="s-opacity">Visibility while not in use</label>
+        <div class="opacity"><span class="scene"><span id="sample"><i data-icon="download"></i><i data-icon="chevron"></i></span></span>
+          <input type="range" id="s-opacity" min="15" max="100" step="5"><output id="s-opacity-val"></output></div></div>
+      <div class="set"><span>Position<small id="pos-msg"></small></span><button id="pos-reset" class="btn" type="button">Reset</button></div>
+
+      <h2>Signed-in sites</h2>
+      <div class="set"><label for="s-session">Use my browser session<small>Lets VidGrab read this browser's cookies, for videos that need an account. They stay on this computer and go only to the site itself.</small></label>
+        <input type="checkbox" class="switch" id="s-session"></div>
+
+      <h2 id="updates">Updates</h2>
+      <div id="offer" class="offer" hidden><h2></h2><ul></ul><p></p>
+        <div class="acts"><button class="btn primary yes" type="button">Update</button><button class="btn plain no" type="button">Not now</button></div></div>
+      <div class="set"><span><span id="update-own"></span><small id="update-msg">Checked once a day.</small></span><button id="update" class="btn" type="button" data-icon="retry">Check for updates</button></div>
+      <div class="set"><label for="s-auto">Install updates without asking</label><input type="checkbox" class="switch" id="s-auto"></div>
+
+      <h2>When something goes wrong</h2>
+      <div class="set"><span>Recent errors<small id="log-msg">Copies a report without cookies or your user name, to send to whoever helps you.</small></span>
+        <div class="acts"><button id="copy-report" class="btn" type="button">Copy report</button><button id="open-log" class="btn" type="button">Show log file</button></div></div>
+      <p id="caps" class="dim"></p>
+    </section>
+  </main>
+
+  <div id="toast" role="status" hidden><span></span><button type="button" hidden>Undo</button></div>
+  <script src="../ui.js"></script>
+  <script src="../subs.js"></script>
   <script src="manager.js"></script>
+  <script src="settings.js"></script>
 </body>
 </html>

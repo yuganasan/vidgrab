@@ -23,7 +23,7 @@ Two ways to use it:
   top-right corner, stepping aside for the page's own buttons there. The left half downloads the best-quality MP4 in one click. The
   right half opens a menu with every resolution the source actually offers, plus
   MP3 bitrates.
-- **The toolbar popup** — same choices, plus the latest downloads and settings.
+- **The toolbar popup** — same choices, plus the downloads that are running.
 
 Every download can be followed, paused and resumed in the **downloads window**.
 
@@ -205,29 +205,31 @@ you point at it.
   progress bar; click again to cancel. It shows `Merging…` / `Converting…` at the
   end, then `Saved`.
 - Click the **caret** → the menu: every available resolution with its file size,
-  and 320 / 192 / 128 kbps MP3. Your default is marked with a blue dot.
+  and 320 / 192 / 128 kbps MP3. Your default is highlighted.
 
 - **Press and hold** the pill, then drag, to move it. It stays at that spot on every
-  video until you drag it again; popup → settings puts it back.
+  video until you drag it again; *Settings* puts it back.
 - **Save to** at the top of the menu picks another folder for that one download. The
-  default folder is in the popup's settings.
+  default folder is in *Settings*.
 
 On a feed (a timeline, an Explore grid) it resolves the specific post under the
 pointer, not the page you happen to be on.
 
-**Downloads window.** Open it with *All downloads* in the popup or *Show all
-downloads* in the pill's menu; a setting opens it with every download. It lists size,
-speed and time left, graphs the selected download's speed, and can pause, resume,
-retry, cancel, open the file or show it in its folder. Space pauses or resumes, Enter
-opens, Delete removes from the list. Removing never deletes a finished file;
+**Downloads window.** Open it with *Downloads* in the popup or *Show all
+downloads* in the pill's menu; a setting opens it with every download. Every entry has
+its own buttons: pause, resume, try again, cancel, open, show in folder, remove. The
+arrow at its end shows the details, with a graph of the speed. A playlist is one entry
+that unfolds. Arrow keys walk through the list, Enter shows details, Delete removes.
+Removing can be undone for a few seconds and never deletes a finished file;
 canceling deletes the partial one. The list survives restarts, and a download cut off
 by closing the browser comes back as paused. Private-window downloads are not
 remembered.
 
 **Popup.** Click the toolbar icon for the same picker with a thumbnail, a live
-view of current downloads, and the settings pane.
+view of current downloads, and the version with *Check for updates* at the bottom.
 
-**Settings.** Show/hide the overlay, its resting opacity, the one-click quality,
+**Settings.** The last entry on the left of the downloads window; *Settings* in the popup
+goes straight there. Show/hide the overlay, its resting opacity, the one-click quality,
 default MP3 bitrate, download folder, and finish notifications. Files go to
 `~/Downloads/VidGrab` unless you set a folder.
 
@@ -280,25 +282,25 @@ the `vidgrab` folder, run the installer again.
 **`HTTP Error 403: Forbidden`, or only low resolutions work.** Almost always a
 stale yt-dlp. These sites change constantly and yt-dlp ships fixes weekly, so
 VidGrab looks for a new one by itself and offers it (see [Updates](#updates)). To look
-right now, popup → settings → *Check for updates*.
+right now, *Check for updates* at the bottom of the popup.
 
 This was the single failure hit while building this, and updating fixed it
 completely. If it persists on YouTube specifically, current yt-dlp may need a PO
 token provider — see yt-dlp's wiki on PO tokens.
 
-**Reading an error.** Every error ends in a code such as `VG-4F9A21`. Select the
-download in the downloads window and press *Copy error report*, or use *Show the log
-file* in the settings: `native/logs/vidgrab.log` has the whole story under that code,
+**Reading an error.** Every error ends in a code such as `VG-4F9A21`. Open the
+details of the download in the downloads window and press *Copy error report*, or use
+*Show log file* in the settings: `native/logs/vidgrab.log` has the whole story under that code,
 with every address that was tried and why it failed. `crash.log` next to it is written
 when the helper itself dies. The log stays on your computer. Access tokens in
 addresses, cookies and your user name are left out, and for private windows
 neither addresses nor messages are written.
 
-**MP3 fails but MP4 works.** ffmpeg is not on PATH. The popup's settings pane
-reports `ffmpeg missing` when that is the case.
+**MP3 fails but MP4 works.** ffmpeg is not on PATH. The last line of the
+settings says `ffmpeg missing` when that is the case.
 
 **Private or age-restricted posts.** Anything your browser needs a login to see,
-the helper also needs a login to see. Turn on *Use browser session* in the popup's
+the helper also needs a login to see. Turn on *Use my browser session* in the
 settings.
 
 **Nothing downloads on Instagram.** Instagram is the most aggressive of the three

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width">
   <title>Choose videos - VidGrab</title>
   <link rel="icon" href="../icons/icon.svg">
+  <link rel="stylesheet" href="../ui.css">
   <link rel="stylesheet" href="list.css">
 </head>
 <body>
@@ -44,11 +45,12 @@
     </div>
     <div class="where">
       <span>Saved in a folder of its own in <b id="dir"></b></span>
-      <button id="change" type="button">Change</button>
+      <button id="change" class="btn" type="button">Change</button>
     </div>
-    <button id="go" class="primary" type="button"></button>
+    <button id="go" class="btn primary" type="button"></button>
     <p id="error" role="alert" hidden></p>
   </footer>
+  <script src="../ui.js"></script>
   <script src="../subs.js"></script>
   <script src="list.js"></script>
 </body>

@@ -2,6 +2,15 @@
 
 The lines under a version are shown to people before they agree to the update.
 
+## 1.8.0
+
+- New design for the popup, the downloads window, the settings and the menu on videos, dark and light.
+- Every download has its own buttons, so the wrong one can no longer be removed. Removing can be undone.
+- "Clear finished" leaves failed downloads alone.
+- Settings have a page of their own. The version and "Check for updates" are always at the bottom of the popup.
+- A playlist is one entry with its own progress that unfolds. "Pause all" and "Resume all" are new.
+- The sizes shown are those of the files you will get.
+
 ## 1.7.0
 
 - Subtitles: choose a language in the menu and it is put into the MP4. Automatic ones are marked as such.

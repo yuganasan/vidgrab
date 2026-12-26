@@ -1018,31 +1018,69 @@ async function cmdDownloadList({ title, entries, total, mode, quality, subs, out
   return { ok: true };
 }
 
-// Drops entries from the list. Finished files stay on disk.
+// Drops entries from the list. Finished files stay on disk, and for a while the
+// partial ones too, so that it can be taken back.
+let removed = [];
+let removedTimer = null;
+
+function forgetRemoved() {
+  clearTimeout(removedTimer);
+  for (const job of removed) discardTemps(job);
+  removed = [];
+}
+
 async function cmdRemove(ids) {
+  clearTimeout(removedTimer);   // one after the other: all of them can come back
   for (const id of ids) {
     const job = jobs.get(id);
     if (!job) continue;
     if (isActive(job)) await cmdStop(id, "cancel");
-    else discardTemps(job);
+    else removed.push(job);
     jobs.delete(id);
     lastSaved.delete(id);
   }
   saveJobs();
   updateBadge();
   pumpLists();
+  removedTimer = setTimeout(forgetRemoved, 12000);
   api.runtime.sendMessage({ type: "vg:jobsRemoved", ids }).catch(() => {});
   return { ok: true };
 }
 
-async function openManager() {
-  const url = api.runtime.getURL("manager/manager.html");
-  const tab = (await api.tabs.query({})).find((t) => t.url === url);
+function cmdUndoRemove() {
+  clearTimeout(removedTimer);
+  for (const job of removed) {
+    jobs.set(job.id, job);
+    lastSaved.set(job.id, job.status);
+  }
+  removed = [];
+  jobsChanged();
+  return { ok: true };
+}
+
+async function cmdAll(how) {
+  const all = [...jobs.values()];
+  if (how === "pause") {
+    // Those that wait first, or they would take the place of the paused ones.
+    for (const id of new Set(all.filter((j) => j.waiting).map((j) => j.list.id))) holdList(id);
+    await Promise.all(all.filter(isActive).map((j) => cmdStop(j.id, "pause")));
+  } else {
+    for (const j of all.filter((x) => x.status === "paused").sort((a, b) => b.startedAt - a.startedAt)) cmdResume(j.id);
+  }
+  return { ok: true };
+}
+
+async function openManager(section) {
+  const page = api.runtime.getURL("manager/manager.html");
+  const url = section === "settings" ? `${page}#settings` : page;
+  const tab = (await api.tabs.query({})).find((t) => (t.url || "").split("#")[0] === page);
   if (tab) {
-    await api.tabs.update(tab.id, { active: true });
+    // Another address of the same page only moves it to that section.
+    const move = section && tab.url !== url ? { url: section === "settings" ? url : `${page}#all` } : {};
+    await api.tabs.update(tab.id, { active: true, ...move });
     await api.windows.update(tab.windowId, { focused: true });
   } else {
-    try { await api.windows.create({ url, type: "popup", width: 960, height: 600 }); }
+    try { await api.windows.create({ url, type: "popup", width: 1020, height: 700 }); }
     catch { await api.tabs.create({ url }); }
   }
   return { ok: true };
@@ -1138,6 +1176,12 @@ function route(msg, sender) {
     case "vg:remove":
       return jobsReady.then(() => cmdRemove(msg.ids));
 
+    case "vg:undoRemove":
+      return jobsReady.then(cmdUndoRemove);
+
+    case "vg:all":
+      return jobsReady.then(() => cmdAll(msg.how));
+
     case "vg:jobs":
       return jobsReady.then(() => ({
         ok: true,
@@ -1145,7 +1189,7 @@ function route(msg, sender) {
       }));
 
     case "vg:openManager":
-      return openManager();
+      return openManager(msg.section);
 
     case "vg:pickFolder":
       return pickFolder().catch((e) => ({ ok: false, error: String(e.message || e) }));

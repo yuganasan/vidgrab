@@ -1,18 +1,7 @@
 /* VidGrab - pick videos from a playlist, a channel or a post with several */
 
-const api = globalThis.browser ?? globalThis.chrome;
-const $ = (id) => document.getElementById(id);
-const send = (msg) => api.runtime.sendMessage(msg).catch((e) => ({ ok: false, error: e.message }));
-
 let list = null;       // what the helper found; each entry gets .index and .box
 let outdir = null;     // a folder for this list only
-
-function fmtDuration(sec) {
-  if (!sec) return "";
-  sec = Math.round(sec);
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = String(sec % 60).padStart(2, "0");
-  return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
-}
 
 const usable = () => list.entries.filter((e) => !e.off);
 const visible = () => usable().filter((e) => !e.row.hidden);
@@ -30,7 +19,7 @@ function makeRow(e) {
   q(".n").textContent = e.index;
   q(".t").textContent = e.title;
   q(".t").title = e.title;
-  q(".d").textContent = e.off ? "Not available" : fmtDuration(e.duration);
+  q(".d").textContent = e.off ? "Not available" : e.duration ? fmtDuration(e.duration) : "";
   if (/^https:\/\//.test(e.thumbnail || "")) q("img").src = e.thumbnail; else q("img").remove();
   return li;
 }
@@ -95,9 +84,6 @@ $("go").addEventListener("click", async () => {
   $("go").disabled = false;
 });
 
-addEventListener("error", (e) => send({ type: "vg:logError", text: (e.error && e.error.stack) || e.message }));
-addEventListener("unhandledrejection", (e) => send({ type: "vg:logError", text: (e.reason && e.reason.stack) || String(e.reason) }));
-
 (async () => {
   const [{ settings }, status, res] = await Promise.all([
     send({ type: "vg:settings.get" }), send({ type: "vg:status" }), send({ type: "vg:list", id: location.hash.slice(1) }),
@@ -122,7 +108,7 @@ addEventListener("unhandledrejection", (e) => send({ type: "vg:logError", text: 
   document.title = `${list.title} - VidGrab`;
   $("title").textContent = list.title;
   const seconds = list.entries.reduce((sum, e) => sum + (e.duration || 0), 0);
-  $("about").textContent = [`${list.entries.length} videos`, fmtDuration(seconds),
+  $("about").textContent = [`${list.entries.length} videos`, seconds && fmtDuration(seconds),
     list.more && `only the first ${list.entries.length} are shown`].filter(Boolean).join(", ");
   $("dir").textContent = settings.downloadDir || (status.caps && status.caps.defaultDir) || "Downloads\\VidGrab";
   $("format").value = `mp4:${settings.defaultVideoQuality ?? "best"}`;

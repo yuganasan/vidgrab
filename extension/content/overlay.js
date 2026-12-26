@@ -273,7 +273,7 @@
   position: absolute;
   inset: 0 auto 0 0;
   width: 0%;
-  background: linear-gradient(90deg, rgba(91, 140, 255, .55), rgba(123, 77, 255, .55));
+  background: rgba(82, 134, 246, .62);
   transition: width .25s ease;
   pointer-events: none;
 }
@@ -291,14 +291,12 @@
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  width: 232px;
+  width: 256px;
   padding: 6px;
-  border-radius: 14px;
-  background: rgba(18, 19, 24, .84);
-  border: 1px solid rgba(255, 255, 255, .16);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, .5), inset 0 1px 0 rgba(255, 255, 255, .07);
-  backdrop-filter: blur(20px) saturate(1.6);
-  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  border-radius: 12px;
+  background: #1f2024;
+  border: 1px solid rgba(255, 255, 255, .14);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, .5);
   display: none;
   max-height: 62vh;
   overflow-y: auto;
@@ -310,50 +308,48 @@
 .panel::-webkit-scrollbar { width: 8px; }
 .panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,.16); border-radius: 4px; }
 
-.head {
-  padding: 7px 9px 9px;
-  border-bottom: 1px solid rgba(255, 255, 255, .09);
-  margin-bottom: 5px;
-}
+.head { padding: 7px 10px 8px; }
 .head .t {
-  font-size: 12px; font-weight: 600; line-height: 1.3;
+  font-size: 13px; font-weight: 600; line-height: 1.35;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.head .s { margin-top: 3px; font-size: 10.5px; opacity: .55; font-weight: 500; }
+.head .s { margin-top: 2px; font-size: 12px; color: #a5a7b0; font-weight: 400; }
 
-.group { padding: 6px 9px 3px; font-size: 10px; letter-spacing: .09em; text-transform: uppercase; opacity: .5; display: flex; align-items: center; gap: 6px; }
+.group { padding: 8px 10px 3px; font-size: 12px; font-weight: 600; color: #a5a7b0; display: flex; align-items: center; gap: 6px; }
+.group svg { display: none; }
 
 .item {
   display: flex; align-items: center; gap: 8px; width: 100%;
-  padding: 8px 9px; border: 0; border-radius: 9px;
+  padding: 7px 10px; border: 0; border-radius: 8px;
   background: transparent; color: inherit; font: inherit; text-align: left;
   cursor: pointer;
 }
 .item:hover { background: rgba(255, 255, 255, .1); }
 .item:focus-visible { outline: 2px solid #7aa2ff; outline-offset: -2px; }
-.item .name { flex: 1; font-size: 12px; }
-.item .meta { font-size: 10.5px; opacity: .5; font-variant-numeric: tabular-nums; }
-.item .dot { width: 5px; height: 5px; border-radius: 50%; background: #5b8cff; opacity: 0; }
-.item.default .dot { opacity: 1; }
+.item .name { flex: 1; font-size: 13px; }
+.item .meta { font-size: 12px; font-weight: 400; color: #a5a7b0; font-variant-numeric: tabular-nums; }
+.item .dot { display: none; }
+.item.default { background: rgba(111, 157, 255, .15); }
+.item.default:hover { background: rgba(111, 157, 255, .24); }
 
-.msg { padding: 10px 9px; font-size: 11.5px; opacity: .65; line-height: 1.45; }
-.msg.err { color: #ff9d9d; opacity: .95; }
+.msg { padding: 10px; font-size: 12.5px; color: #c3c5cc; line-height: 1.45; }
+.msg.err { color: #f7a29e; }
 .msg a { color: #9fbcff; }
 
 .dest {
   display: flex; align-items: center; gap: 8px; width: 100%;
-  padding: 7px 9px; border: 1px dashed rgba(255, 255, 255, .2); border-radius: 9px;
+  padding: 7px 10px; border: 0; border-radius: 8px;
   background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
 }
 .dest:hover { background: rgba(255, 255, 255, .08); }
 .dest:focus-visible { outline: 2px solid #7aa2ff; outline-offset: -2px; }
-.dest.once { border-style: solid; border-color: #5b8cff; background: rgba(91, 140, 255, .16); }
+.dest.once { background: rgba(111, 157, 255, .15); }
 .dest svg { flex: none; }
 .dest .where { flex: 1; min-width: 0; }
-.dest .k { display: block; font-size: 10px; opacity: .6; }
-.dest .p { display: block; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
-.dest .c { font-size: 10.5px; color: #9fbcff; }
+.dest .k { display: block; font-size: 12px; color: #a5a7b0; font-weight: 400; }
+.dest .p { display: block; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.dest .c { font-size: 12px; color: #9dbcff; }
 
 .sep { height: 1px; background: rgba(255, 255, 255, .09); margin: 5px 0; }
 
@@ -951,7 +947,7 @@
       panel.appendChild(sep);
       const ag = document.createElement("div");
       ag.className = "group";
-      ag.innerHTML = `${ICONS.note}<span>Audio · MP3</span>`;
+      ag.innerHTML = `${ICONS.note}<span>Sound only, MP3</span>`;
       panel.appendChild(ag);
       panel.appendChild(row({
         name: "Extract MP3",
@@ -979,7 +975,7 @@
 
     const vg = document.createElement("div");
     vg.className = "group";
-    vg.innerHTML = `${ICONS.film}<span>Video · MP4</span>`;
+    vg.innerHTML = `${ICONS.film}<span>Video, MP4</span>`;
     panel.appendChild(vg);
     if ((info.subtitles || []).length) panel.appendChild(subsRow(data));
 
@@ -993,7 +989,7 @@
     for (const f of info.videoFormats || []) {
       panel.appendChild(row({
         name: `${f.height}p${f.fps && f.fps >= 50 ? ` ${Math.round(f.fps)}` : ""}`,
-        meta: f.filesize ? fmtBytes(f.filesize) : (f.vcodec || ""),
+        meta: f.filesize ? `${f.approx ? "~" : ""}${fmtBytes(f.filesize)}` : "",
         mode: "mp4", quality: f.height,
         isDefault: settings.defaultVideoQuality === f.height,
       }));
@@ -1003,7 +999,7 @@
 
     const ag = document.createElement("div");
     ag.className = "group";
-    ag.innerHTML = `${ICONS.note}<span>Audio · MP3</span>`;
+    ag.innerHTML = `${ICONS.note}<span>Sound only, MP3</span>`;
     panel.appendChild(ag);
 
     for (const kbps of [320, 192, 128]) {

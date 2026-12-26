@@ -52,7 +52,7 @@ import updates
 import vlog
 import ytdlp_update
 
-HOST_VERSION = "1.7.0"
+HOST_VERSION = "1.8.0"
 
 # ---------------------------------------------------------------------------
 # Wire
@@ -430,15 +430,15 @@ def summarize(raw):
         h = resolution(f)
         if not h:
             continue
-        score = f.get("tbr") or f.get("vbr") or 0
-        prev = by_height.get(h)
-        if prev is None or score > (prev.get("tbr") or prev.get("vbr") or 0):
-            by_height[h] = f
+        by_height[h] = f    # sorted as for a download, so the last one is what comes
 
     video_formats = []
     for h in sorted(by_height, reverse=True):
         f = by_height[h]
         size = f.get("filesize") or f.get("filesize_approx")
+        approx = not f.get("filesize")
+        if not size and f.get("tbr") and raw.get("duration"):
+            size = int(f["tbr"] * 1000 / 8 * raw["duration"])
         # Video-only streams under-report; add a rough audio track allowance.
         if size and f.get("acodec") in (None, "none") and raw.get("duration"):
             size += int(raw["duration"] * 128 * 1000 / 8)
@@ -447,6 +447,7 @@ def summarize(raw):
             "fps": f.get("fps"),
             "vcodec": (f.get("vcodec") or "").split(".")[0] or None,
             "filesize": size,
+            "approx": approx,
         })
 
     thumb = raw.get("thumbnail")
@@ -896,6 +897,7 @@ def probe(url, referer=None, cookies=None, page=None, streams=None, page_title=N
 def probe_lib(cand, cookies):
     opts = {"noplaylist": True, "quiet": True, "no_warnings": True, "socket_timeout": 20,
             "skip_download": True, "playlist_items": "1", "color": "no_color",
+            "format_sort": video_format_sort("best"),
             "writesubtitles": True}   # some sites are only asked for them when wanted
     opts.update(session_opts(cand, cookies))
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -904,7 +906,8 @@ def probe_lib(cand, cookies):
 
 
 def probe_bin(cand, cookies):
-    args = [YTDLP_BIN, "-J", "--no-playlist", "--playlist-items", "1", "--no-warnings"]
+    args = [YTDLP_BIN, "-J", "--no-playlist", "--playlist-items", "1", "--no-warnings",
+            "-S", ",".join(video_format_sort("best"))]
     if cand["referer"]:
         args += ["--referer", cand["referer"]]
     if cookies == "auto":
@@ -1578,9 +1581,13 @@ def handle(msg):
             send({"rpc": rpc, "ok": True, **done})
 
         elif command == "update":   # asked by extensions older than 1.6
-            if not msg.get("onFailure"):
-                raise RuntimeError("Install the new version of the VidGrab add-on first.")
-            send({"rpc": rpc, "ok": True, "updated": False})
+            if msg.get("onFailure"):
+                send({"rpc": rpc, "ok": True, "updated": False})
+            else:   # its button is the only one it has, so let it bring the new add-on
+                release = self_update.latest_release()
+                self_update.open_addon(release)
+                send({"rpc": rpc, "ok": True, "updated": True,
+                      "version": f"VidGrab {release['version']} once you press Add in the window that asks"})
 
         elif command == "log":
             vlog.write("ERROR" if msg.get("error") else "INFO", "extension: " + str(msg.get("text"))[:4000],
