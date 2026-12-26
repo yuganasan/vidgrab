@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>VidGrab downloads</title>
+  <link rel="icon" href="../icons/icon.svg">
+  <link rel="stylesheet" href="manager.css">
+</head>
+<body>
+  <header class="toolbar">
+    <button id="a-resume" type="button">Resume</button>
+    <button id="a-pause" type="button">Pause</button>
+    <button id="a-cancel" type="button">Cancel</button>
+    <span class="gap"></span>
+    <button id="a-open" type="button">Open</button>
+    <button id="a-folder" type="button">Show in folder</button>
+    <span class="gap"></span>
+    <button id="a-remove" type="button" title="Takes it off this list. A finished file stays on disk.">Remove</button>
+    <span class="fill"></span>
+    <button id="a-clear" type="button" title="Takes finished, failed and canceled downloads off this list. Files stay on disk.">Clear finished</button>
+  </header>
+
+  <div class="body">
+    <nav id="filters" aria-label="Filter">
+      <button type="button" data-f="all">All <b></b></button>
+      <button type="button" data-f="active">Downloading <b></b></button>
+      <button type="button" data-f="paused">Paused <b></b></button>
+      <button type="button" data-f="done">Finished <b></b></button>
+      <button type="button" data-f="failed">Failed <b></b></button>
+    </nav>
+
+    <main>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr><th class="c-name">File</th><th class="c-size">Size</th><th class="c-prog">Status</th>
+                <th class="c-speed">Speed</th><th class="c-eta">Time left</th><th class="c-date">Added</th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <p id="empty" hidden></p>
+      </div>
+
+      <section id="detail" hidden aria-label="Selected download">
+        <div class="d-top">
+          <div id="d-thumb"></div>
+          <div class="d-head">
+            <h1 id="d-title"></h1>
+            <p id="d-status"></p>
+          </div>
+        </div>
+        <div class="bar big"><i id="d-bar"></i></div>
+        <div class="d-grid">
+          <dl>
+            <dt>Downloaded</dt><dd id="d-done"></dd>
+            <dt>Speed</dt><dd id="d-speed"></dd>
+            <dt>Time left</dt><dd id="d-eta"></dd>
+            <dt>Format</dt><dd id="d-format"></dd>
+            <dt>Saved to</dt><dd id="d-path"></dd>
+            <dt>From</dt><dd><a id="d-url" target="_blank" rel="noreferrer"></a></dd>
+          </dl>
+          <figure id="d-graph">
+            <svg viewBox="0 0 240 90" preserveAspectRatio="none" aria-hidden="true">
+              <path id="g-area"/><path id="g-line"/>
+            </svg>
+            <figcaption id="g-cap"></figcaption>
+          </figure>
+        </div>
+      </section>
+    </main>
+  </div>
+  <p id="toast" role="alert" hidden></p>
+  <script src="manager.js"></script>
+</body>
+</html>

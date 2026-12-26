@@ -1,0 +1,11 @@
+# Written by install_host.py, with this computer's own paths in them
+native/vidgrab.json
+native/vidgrab-chrome.json
+native/vidgrab-host.bat
+native/vidgrab-host.sh
+
+# yt-dlp, downloaded by the helper
+native/ytdlp/
+
+__pycache__/
+*.pyc

@@ -1,0 +1,890 @@
+/* VidGrab - background page
+ *
+ * Owns the single long-lived connection to the native helper, turns UI
+ * requests into host commands, and fans progress events back out to the
+ * popup and to any content-script overlay that started a job.
+ */
+
+const api = globalThis.browser ?? globalThis.chrome;
+
+const HOST_NAME = "vidgrab";
+const PROBE_TTL_MS = 5 * 60 * 1000;
+
+// Chrome cannot draw an SVG in a notification.
+const NOTIFY_ICON = globalThis.ServiceWorkerGlobalScope ? "icons/icon-128.png" : "icons/icon.svg";
+
+const DEFAULT_SETTINGS = {
+  overlayEnabled: true,
+  overlayOpacity: 0.45,
+  defaultVideoQuality: "best", // "best" | 2160 | 1440 | 1080 | 720 | 480 | 360
+  defaultAudioBitrate: 192,    // 320 | 192 | 128
+  downloadDir: "",             // empty -> host default (~/Downloads/VidGrab)
+  notifyOnFinish: true,
+  useBrowserSession: false,    // opt-in: hand the browser's cookies to the helper
+  pillPos: null,               // {fx, fy} within the video, once dragged somewhere
+  openManagerOnStart: false,
+  lastPickedDir: "",           // where the one-off folder dialog starts
+};
+
+/* ------------------------------------------------------------------ *
+ * Native host plumbing
+ * ------------------------------------------------------------------ */
+
+let port = null;
+let hostState = { connected: false, error: null, caps: null };
+let hostAnswered = false;      // tells a crashed helper from one that never started
+let nextRpcId = 1;
+const pending = new Map();     // rpcId -> {resolve, reject, timer}
+const jobs = new Map();        // jobId -> job record
+const probeCache = new Map();  // url -> {at, data}
+
+function connectHost() {
+  if (port) return port;
+  try {
+    port = api.runtime.connectNative(HOST_NAME);
+  } catch (e) {
+    hostState = { connected: false, error: String((e && e.message) || e), caps: null };
+    port = null;
+    return null;
+  }
+
+  port.onMessage.addListener(onHostMessage);
+  port.onDisconnect.addListener(() => {
+    const err = api.runtime.lastError;
+    const crashed = hostAnswered;
+    hostAnswered = false;
+    port = null;
+    hostState = {
+      connected: false,
+      error: err ? (err.message || String(err)) : "Helper disconnected.",
+      caps: null,
+    };
+    // Fail everything still in flight so the UI never hangs.
+    for (const [, p] of pending) {
+      clearTimeout(p.timer);
+      p.reject(Object.assign(new Error(hostState.error), { crashed }));
+    }
+    pending.clear();
+    for (const job of jobs.values()) {
+      if (!isActive(job)) continue;
+      if (crashed && !job.revived && !job.stopping) {   // once, from the partial files
+        job.revived = true;
+        startJob(job);
+        continue;
+      }
+      job.status = "error";
+      job.stage = "error";
+      job.error = hostState.error;
+      broadcastJob(job);
+    }
+  });
+
+  hostState = { connected: true, error: null, caps: null };
+  return port;
+}
+
+/* A new yt-dlp is only loaded by a fresh helper process. Restarting kills
+ * whatever is in flight, so it waits until nothing is. */
+
+let restartPending = false;
+
+function hostBusy(exceptJobId) {
+  if (pending.size) return true;
+  for (const j of jobs.values()) {
+    if (j.id !== exceptJobId && isActive(j)) return true;
+  }
+  return false;
+}
+
+function restartIfIdle(exceptJobId) {
+  if (!restartPending || hostBusy(exceptJobId)) return false;
+  restartPending = false;
+  if (port) port.disconnect();   // the next rpc() starts a new one
+  port = null;
+  hostState = { connected: false, error: null, caps: null };
+  probeCache.clear();
+  return true;
+}
+
+async function updateYtdlp(onFailure, exceptJobId) {
+  const res = await rpc("update", { onFailure }, 420000);
+  if (res.updated) restartPending = true;
+  return { ...res, restarted: restartIfIdle(exceptJobId) };
+}
+
+// Sites break old yt-dlp versions all the time. After a failure, true means a
+// newer one was just loaded and the same request is worth repeating.
+async function updatedAfterFailure(exceptJobId) {
+  try { return (await updateYtdlp(true, exceptJobId)).restarted; } catch { return false; }
+}
+
+function rpc(command, payload = {}, timeoutMs = 90000) {
+  return new Promise((resolve, reject) => {
+    const p = connectHost();
+    if (!p) {
+      reject(new Error(hostState.error || "Helper not reachable."));
+      return;
+    }
+    const id = nextRpcId++;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("Helper did not answer in time."));
+    }, timeoutMs);
+    pending.set(id, { resolve, reject, timer });
+    try {
+      p.postMessage({ rpc: id, command, ...payload });
+    } catch (e) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(e);
+    }
+  });
+}
+
+function onHostMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  hostAnswered = true;
+
+  // Reply to an rpc() call.
+  if (msg.rpc != null && pending.has(msg.rpc)) {
+    const { resolve, reject, timer } = pending.get(msg.rpc);
+    clearTimeout(timer);
+    pending.delete(msg.rpc);
+    if (msg.ok === false) reject(new Error(msg.error || "Helper error."));
+    else resolve(msg);
+    // Later, so whoever awaited this reply can send a follow-up first.
+    if (restartPending) setTimeout(restartIfIdle, 1000);
+    return;
+  }
+
+  if (msg.event === "ytdlp-updated") {
+    restartPending = true;
+    restartIfIdle();
+    return;
+  }
+
+  // Unsolicited job event.
+  if (msg.event && msg.jobId) {
+    const job = jobs.get(msg.jobId);
+    if (!job) return;
+
+    if (msg.event === "progress") {
+      if (job.stopping) return;   // "Pausing..." must not flip back to a percentage
+      job.status = "running";
+      job.percent = msg.percent ?? job.percent;
+      job.speed = msg.speed ?? null;
+      job.bps = msg.bps ?? null;
+      job.eta = msg.eta ?? null;
+      job.done = msg.done ?? job.done;
+      job.total = msg.total ?? job.total;
+      job.stage = msg.stage || job.stage;
+      job.thumbnail = msg.thumbnail ?? job.thumbnail;
+      job.height = msg.height ?? job.height;
+      job.source = msg.source ?? job.source;
+      if (msg.title) job.title = msg.title;
+    } else if (msg.event === "done") {
+      job.status = "done";
+      job.percent = 100;
+      job.file = msg.file || null;
+      job.stage = "done";
+      job.total = msg.total ?? job.total;
+      job.done = job.total;
+      job.finishedAt = Date.now();
+      job.temps = [];
+      if (msg.title) job.title = msg.title;
+      notifyDone(job);
+    } else if (msg.event === "error") {
+      job.temps = msg.temps || job.temps;
+      if (!job.stopping && !msg.canceled && !job.retried) {
+        retryAfterUpdate(job, msg.error);
+        return;
+      }
+      if (job.stopping) { settleStopped(job); return; }
+      job.status = msg.canceled ? "canceled" : "error";
+      job.error = msg.error || null;
+      job.stage = job.status;
+    }
+    broadcastJob(job);
+    restartIfIdle();
+  }
+}
+
+async function retryAfterUpdate(job, error) {
+  job.retried = true;
+  job.stage = "updating";
+  broadcastJob(job);
+  const again = await updatedAfterFailure(job.id);
+  if (!isActive(job)) return;   // paused or canceled meanwhile
+  if (again) {
+    job.stage = "starting";
+    job.percent = 0;
+    await startJob(job);
+    return;
+  }
+  job.status = "error";
+  job.stage = "error";
+  job.error = error || null;
+  broadcastJob(job);
+  restartIfIdle();
+}
+
+/* ------------------------------------------------------------------ *
+ * Settings
+ * ------------------------------------------------------------------ */
+
+async function getSettings() {
+  const stored = await api.storage.local.get("settings");
+  return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+}
+
+async function setSettings(patch) {
+  const next = { ...(await getSettings()), ...patch };
+  await api.storage.local.set({ settings: next });
+  // Let open tabs update their overlay immediately.
+  const tabs = await api.tabs.query({});
+  for (const t of tabs) {
+    api.tabs.sendMessage(t.id, { type: "vg:settings", settings: next }).catch(() => {});
+  }
+  return next;
+}
+
+/* ------------------------------------------------------------------ *
+ * Media sniffer
+ *
+ * yt-dlp knows ~1800 sites. For everything else, watch what the page
+ * actually loads and offer those streams as a fallback. Manifests (HLS/DASH)
+ * matter most - handing yt-dlp an .m3u8 gets every variant and the right
+ * audio track, which beats grabbing one progressive file.
+ * ------------------------------------------------------------------ */
+
+const MAX_SNIFFED_PER_TAB = 40;
+const sniffed = new Map();     // tabId -> Map(key -> entry), see recordMedia()
+const lastPage = new Map();    // tabId -> address, without a plain #fragment
+const pageSince = new Map();   // tabId -> when a page without reloads last moved on
+
+/* Chrome stops an idle background script after 30 seconds and starts it again
+ * for the next event, so there the lists above live in session storage too. */
+const sessionStore = globalThis.ServiceWorkerGlobalScope ? api.storage.session : null;
+let restored = !sessionStore;
+const sniffReady = !sessionStore ? Promise.resolve() : sessionStore.get("sniffer").then(({ sniffer }) => {
+  if (!sniffer) return;
+  for (const [tabId, entries] of sniffer.sniffed) sniffed.set(tabId, new Map(entries));
+  for (const [tabId, page] of sniffer.lastPage) lastPage.set(tabId, page);
+  for (const [tabId, at] of sniffer.pageSince) pageSince.set(tabId, at);
+}).catch(() => {}).then(() => { restored = true; });
+
+let sniffTimer = null;
+function saveSniffer() {
+  if (!sessionStore || sniffTimer) return;
+  sniffTimer = setTimeout(() => {
+    sniffTimer = null;
+    sessionStore.set({ sniffer: {
+      // "read" is the promise of inspect(); without it the manifest is read again
+      sniffed: [...sniffed].map(([id, m]) => [id, [...m].map(([key, { read, ...entry }]) => [key, entry])]),
+      lastPage: [...lastPage], pageSince: [...pageSince],
+    } }).catch(() => {});
+  }, 500);
+}
+
+// Events that arrive before the lists are back wait for them, in order.
+const sniffing = (fn) => (...args) => {
+  const run = () => { fn(...args); saveSniffer(); };
+  if (restored) run(); else sniffReady.then(run);
+};
+
+const MANIFEST_RE = /\.(m3u8|mpd)(\?|#|$)/i;
+const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mov|m4a|mp3|aac|ogg|opus|flac|wav)(\?|#|$)/i;
+// HLS/DASH segments are noise - the manifest already describes them.
+const SEGMENT_RE = /\.(ts|m4s|cmfv|cmfa)(\?|#|$)|\/seg(ment)?[-_]?\d+|[?&]range=/i;
+// Some players fetch one file in pieces and name the piece in the address.
+const PIECE_RE = /([?&])(?:bytestart|byteend|bytes)=\d*-?\d*(?=&|#|$)/gi;
+
+const AD_RE = /^https?:\/\/([^/]+\.)?(2mdn\.net|criteo\.(net|com)|adnxs\.com|teads\.tv|innovid\.com|serving-sys\.com|adform\.net|vidban\.com|medyanet-vod\.ercdn\.net)\/|\/gfp_video_ads\//i;
+const GOOGLE_VIDEO_RE = /^https?:\/\/[^/]+\.googlevideo\.com\//i;
+const GOOGLE_PAGE_RE = /^https?:\/\/([^/]+\.)?(youtube|youtube-nocookie|google|googleapis|blogger)\.com\//i;
+
+// Google serves video ads from the same hosts as YouTube's own videos.
+function isAd(url, page) {
+  return AD_RE.test(url) || (GOOGLE_VIDEO_RE.test(url) && !GOOGLE_PAGE_RE.test(page || ""));
+}
+
+function classify(url, contentType, size) {
+  if (MANIFEST_RE.test(url)) return "manifest";
+  if (/mpegurl|dash\+xml/i.test(contentType)) return "manifest";
+  if (SEGMENT_RE.test(url) || /^(text\/html|video\/mp2t)/i.test(contentType)) return null;
+  const isMediaType = /^(video|audio)\//i.test(contentType);
+  if (!isMediaType && !MEDIA_EXT_RE.test(url)) return null;
+  // Ignore thumbnail-sized junk and tracking pixels dressed as media.
+  if (size != null && size > 0 && size < 128 * 1024) return null;
+  return /^audio\//i.test(contentType) ? "audio" : "video";
+}
+
+// The whole file, when the address names only a piece of it. Edited as text:
+// a signed link must keep the rest byte for byte.
+function wholeFile(url) {
+  PIECE_RE.lastIndex = 0;
+  if (!PIECE_RE.test(url)) return url;
+  return url.replace(PIECE_RE, "$1").replace(/([?&])&+/g, "$1").replace(/[?&](?=#|$)/, "");
+}
+
+// Players add counters to the address of one and the same file.
+function mediaKey(url) {
+  const path = url.split(/[?#]/)[0];
+  return MANIFEST_RE.test(path) || !MEDIA_EXT_RE.test(path) ? url : path;
+}
+
+function recordMedia(details) {
+  if (details.tabId == null || details.tabId < 0) return;
+  if (details.statusCode >= 300 && details.statusCode !== 304) return;
+  let contentType = "", size = null, whole = null;
+  for (const h of details.responseHeaders || []) {
+    const name = h.name.toLowerCase();
+    if (name === "content-type") contentType = h.value || "";
+    else if (name === "content-length") size = parseInt(h.value, 10);
+    else if (name === "content-range") whole = parseInt((h.value || "").split("/")[1], 10);
+  }
+  if (details.statusCode === 206) size = whole;
+
+  const url = wholeFile(details.url);
+  const piece = url !== details.url;
+  if (piece || !Number.isFinite(size)) size = null;
+  const kind = classify(url, contentType, size);
+  if (!kind) return;
+
+  let forTab = sniffed.get(details.tabId);
+  if (!forTab) sniffed.set(details.tabId, forTab = new Map());
+  const page = details.documentUrl || details.originUrl ||
+    (/^https?:/.test(details.initiator || "") ? `${details.initiator}/` : null);   // Chrome: origin only
+  const add = (entry) => {
+    const key = mediaKey(entry.url);
+    if (forTab.has(key)) return;   // later sightings are usually range re-requests
+    forTab.set(key, { size: null, type: null, at: Date.now(), frameId: details.frameId, page,
+                      ad: isAd(entry.url, page), ...entry });
+  };
+
+  // Reddit plays one ready-made file; its playlist next door has every quality.
+  const reddit = url.match(/^https:\/\/(?:packaged-media|v)\.redd\.it\/(\w+)\//);
+  if (reddit) add({ url: `https://v.redd.it/${reddit[1]}/DASHPlaylist.mpd`, kind: "manifest", same: mediaKey(url) });
+  // A piece belongs to a player that fetches the sound separately.
+  add({ url, kind, type: contentType.split(";")[0] || null, size, silent: piece });
+
+  while (forTab.size > MAX_SNIFFED_PER_TAB) {
+    // The oldest file goes. Manifests stay: the first is usually the master.
+    const old = [...forTab].find(([, m]) => m.kind !== "manifest") || [...forTab][MAX_SNIFFED_PER_TAB / 2];
+    forTab.delete(old[0]);
+  }
+}
+
+function forgetTab(tabId) {
+  sniffed.delete(tabId);
+  pageSince.delete(tabId);
+  lastPage.delete(tabId);
+}
+
+try {
+  api.webRequest.onHeadersReceived.addListener(
+    sniffing(recordMedia),
+    { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object"] },
+    ["responseHeaders"]
+  );
+  // Loading a page invalidates whatever we saw before.
+  api.webRequest.onBeforeRequest.addListener(
+    sniffing((details) => forgetTab(details.tabId)),
+    { urls: ["<all_urls>"], types: ["main_frame"] }
+  );
+} catch (e) {
+  console.warn("VidGrab: media sniffer unavailable", e);
+}
+
+// A page that changes its address without loading keeps its streams, but those
+// of the new address come first. Its video may have started just before.
+const onPageMoved = sniffing((tabId, changeInfo) => {
+  const page = changeInfo.url.replace(/#(?![!/]).*$/, "");
+  if (lastPage.has(tabId) && lastPage.get(tabId) !== page) pageSince.set(tabId, Date.now() - 3000);
+  lastPage.set(tabId, page);
+});
+api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url) onPageMoved(tabId, changeInfo);
+});
+api.tabs.onRemoved.addListener(sniffing((tabId) => forgetTab(tabId)));
+
+/* What a manifest is can only be told from its text. A master lists every
+ * quality and the sound; the playlists it names are single pieces of it, and a
+ * page requests those too. */
+
+async function readText(url) {
+  const res = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(4000) });
+  if (!res.ok) throw new Error(String(res.status));
+  return res.text();
+}
+
+const hlsDuration = (text) => (/#EXT-X-ENDLIST/.test(text)
+  ? [...text.matchAll(/#EXTINF:([\d.]+)/g)].reduce((sum, m) => sum + Number(m[1]), 0) || null
+  : null);
+
+async function readManifest(m) {
+  const text = await readText(m.url);
+  const abs = (u) => { try { return new URL(u, m.url).href; } catch { return u; } };
+  if (/<MPD[\s>]/.test(text)) {
+    m.master = true;
+    m.drm = /<ContentProtection[^>]+urn:uuid:/i.test(text);
+    const d = text.match(/mediaPresentationDuration="PT(?:([\d.]+)H)?(?:([\d.]+)M)?(?:([\d.]+)S)?"/);
+    if (d) m.duration = (d[1] || 0) * 3600 + (d[2] || 0) * 60 + Number(d[3] || 0);
+    return;
+  }
+  m.drm = /#EXT-X-(SESSION-)?KEY:[^\n]*(com\.widevine|com\.microsoft\.playready|com\.apple\.streamingkeydelivery|urn:uuid:)/i.test(text);
+  if (!/#EXT-X-STREAM-INF/.test(text)) {
+    m.duration = hlsDuration(text);
+    m.captions = /^[^#\s].*\.(web)?vtt(\?|\s*$)/im.test(text);
+    return;
+  }
+  m.master = true;
+  const variants = [...text.matchAll(/#EXT-X-STREAM-INF[^\n]*\n(?:#[^\n]*\n|\s*\n)*([^#\s][^\r\n]*)/g)].map((x) => abs(x[1].trim()));
+  m.parts = [...variants, ...[...text.matchAll(/URI="([^"]+)"/g)].map((x) => abs(x[1]))];
+  if (variants[0]) m.duration = hlsDuration(await readText(variants[0]));
+}
+
+const inspect = (m) => m.read || (m.read = readManifest(m).catch(() => {}));
+
+/* Everything the tab was seen loading, most likely the wanted video first.
+ * at: what the page knows about the video in question - frameId, direct (the
+ * file in its <video> tag) and duration, each optional. */
+async function sniffedFor(tabId, at = {}) {
+  await sniffReady;
+  let list = [...(sniffed.get(tabId) || new Map()).values()];
+  await Promise.all(list.filter((m) => m.kind === "manifest" && !m.ad).map(inspect));
+
+  const parts = new Set(list.flatMap((m) => m.parts || []));
+  list = list.filter((m) => !m.captions && !(parts.has(m.url) && !m.master));
+
+  const directKey = at.direct && mediaKey(wholeFile(at.direct));
+  if (directKey && !list.some((m) => mediaKey(m.url) === directKey)) {
+    list.push({
+      url: at.direct, kind: MANIFEST_RE.test(at.direct) ? "manifest" : "video", type: null, size: null,
+      at: Date.now(), frameId: at.frameId, page: at.page, ad: isAd(at.direct, at.page),
+    });
+  }
+
+  const isDirect = (m) => !!directKey && (mediaKey(m.url) === directKey || m.same === directKey);
+  const since = pageSince.get(tabId) || 0;
+  const rank = (m) => {
+    const known = m.duration && Number.isFinite(at.duration) && at.duration > 0;
+    const fits = known && Math.abs(m.duration - at.duration) <= Math.max(2, at.duration * 0.03);
+    return [
+      m.ad, m.drm, !isDirect(m),
+      at.frameId != null && m.frameId !== at.frameId,
+      known ? (fits ? 0 : 2) : 1,
+      m.at < since, m.silent,
+      ["manifest", "video", "audio"].indexOf(m.kind), m.kind === "manifest" && !m.master,
+      m.kind === "manifest" ? m.at : -(m.size || 0),
+    ].map(Number);
+  };
+  const ranked = list.map((m) => ({ m, r: rank({ ad: false, drm: false, silent: false, ...m }) }));
+  ranked.sort((a, b) => {
+    const i = a.r.findIndex((v, n) => v !== b.r[n]);
+    return i < 0 ? 0 : a.r[i] - b.r[i];
+  });
+  return ranked.map(({ m }) => ({
+    url: m.url, kind: m.kind, type: m.type, page: m.page, ad: !!m.ad, drm: !!m.drm, silent: !!m.silent,
+    size: m.kind === "manifest" ? null : m.size,   // that of a playlist says nothing
+    direct: isDirect(m),
+  }));
+}
+
+/* Which video a message is about. The pill sends from the video's own frame;
+ * the popup passes on what "vg:pageTarget" told it. */
+async function videoContext(msg, sender) {
+  const tabId = msg.tabId ?? (sender.tab ? sender.tab.id : null);
+  const frameId = msg.frameId ?? (msg.tabId == null ? sender.frameId : null);
+  const tab = tabId == null ? null : await api.tabs.get(tabId).catch(() => null);
+  const media = tabId == null ? [] : await sniffedFor(tabId, {
+    frameId, direct: msg.direct, duration: msg.duration, page: msg.referer,
+  });
+  const usable = media.filter((m) => !m.ad && !m.drm && (!m.silent || m.direct));
+  return {
+    tabId, media,
+    page: frameId && tab ? tab.url : null,
+    pageTitle: tab ? tab.title : null,
+    incognito: !!(tab && tab.incognito),
+    // For the helper: what to try when the address itself gets it nowhere.
+    streams: [...usable.filter((m) => m.kind !== "audio").slice(0, 3), ...usable.filter((m) => m.kind === "audio").slice(0, 1)]
+      .map((m) => ({ url: m.url, kind: m.kind, referer: m.page || msg.referer || null, sure: m.direct || m.kind === "manifest" })),
+    picked: media.find((m) => m.url === msg.url) || null,
+  };
+}
+
+/* The popup knows only the tab. Ask every frame for its biggest video. */
+async function pageTarget(tabId) {
+  const tab = await api.tabs.get(tabId);
+  const reports = [];
+  const nonce = Math.random().toString(36).slice(2);
+  const collect = (msg, sender) => {
+    if (msg && msg.type === "vg:frameReport" && msg.nonce === nonce) reports.push({ ...msg, frameId: sender.frameId });
+  };
+  api.runtime.onMessage.addListener(collect);
+  await api.tabs.sendMessage(tabId, { type: "vg:frameTarget", nonce }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 250));
+  api.runtime.onMessage.removeListener(collect);
+  const best = reports.filter((r) => r.area && !(r.direct && isAd(r.direct, r.referer)))
+    .sort((a, b) => b.area - a.area)[0];
+  if (!best) return { url: tab.url, referer: tab.url, frameId: 0 };
+  const { url, referer, direct, duration, drm, frameId } = best;
+  return { url, referer, direct, duration, drm, frameId };
+}
+
+/* ------------------------------------------------------------------ *
+ * Fan-out
+ * ------------------------------------------------------------------ */
+
+const isActive = (job) => job.status === "running" || job.status === "queued";
+
+function jobView(job) {
+  return {
+    id: job.id, url: job.url, mode: job.mode, quality: job.quality,
+    title: job.title, status: job.status, percent: job.percent,
+    speed: job.speed, bps: job.bps, eta: job.eta, stage: job.stage,
+    done: job.done, total: job.total, height: job.height,
+    thumbnail: job.thumbnail, referer: job.referer, outdir: job.outdir,
+    file: job.file, error: job.error, source: job.source,
+    startedAt: job.startedAt, finishedAt: job.finishedAt,
+  };
+}
+
+/* The list outlives the browser session, so finished downloads can be found
+ * again and interrupted ones resumed. Private-window downloads are not kept. */
+
+const MAX_HISTORY = 200;
+let saveTimer = null;
+const lastSaved = new Map();   // jobId -> status, so progress alone never writes
+
+function saveJobs() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const keep = [...jobs.values()].filter((j) => !j.incognito)
+      .sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_HISTORY);
+    api.storage.local.set({ jobs: keep }).catch(() => {});
+  }, 300);
+}
+
+const jobsReady = api.storage.local.get("jobs").then(({ jobs: stored }) => {
+  for (const job of Array.isArray(stored) ? stored : []) {
+    if (jobs.has(job.id)) continue;
+    if (isActive(job)) {   // the browser closed, or the helper went with it
+      job.status = "paused";
+      job.stage = "paused";
+      job.stopping = null;
+    }
+    job.speed = job.bps = job.eta = null;
+    jobs.set(job.id, job);
+  }
+  updateBadge();
+}).catch(() => {});
+
+function updateBadge() {
+  const n = [...jobs.values()].filter(isActive).length;
+  api.browserAction.setBadgeText({ text: n ? String(n) : "" });
+  api.browserAction.setBadgeBackgroundColor({ color: "#5b8cff" });
+}
+
+function broadcastJob(job) {
+  if (!isActive(job)) job.speed = job.bps = job.eta = null;
+  if (lastSaved.get(job.id) !== job.status) {
+    lastSaved.set(job.id, job.status);
+    saveJobs();
+    updateBadge();
+  }
+  const message = { type: "vg:job", job: jobView(job) };
+  api.runtime.sendMessage(message).catch(() => {});   // popup and downloads window, if open
+  if (job.tabId != null) {
+    api.tabs.sendMessage(job.tabId, message).catch(() => {});
+  }
+}
+
+async function notifyDone(job) {
+  const s = await getSettings();
+  if (!s.notifyOnFinish) return;
+  try {
+    await api.notifications.create(`vg-${job.id}`, {
+      type: "basic",
+      iconUrl: api.runtime.getURL(NOTIFY_ICON),
+      title: "VidGrab - download finished",
+      message: `${job.title || job.url}\n${job.file || ""}`,
+    });
+  } catch { /* notifications are a nicety, never fatal */ }
+}
+
+/* ------------------------------------------------------------------ *
+ * Commands
+ * ------------------------------------------------------------------ */
+
+async function cmdStatus(force) {
+  if (hostState.caps && !force) {
+    return { ok: true, connected: true, caps: hostState.caps };
+  }
+  try {
+    const res = await rpc("hello", {}, 15000);
+    hostState.caps = {
+      hostVersion: res.hostVersion,
+      ytdlp: res.ytdlp || null,
+      ffmpeg: !!res.ffmpeg,
+      python: res.python || null,
+      defaultDir: res.defaultDir || null,
+      ytdlpCheck: res.ytdlpCheck || null,
+    };
+    return { ok: true, connected: true, caps: hostState.caps };
+  } catch (e) {
+    return { ok: false, connected: false, error: String(e.message || e) };
+  }
+}
+
+// Cookies and Referer are what turn "403 / login required" into a real
+// download, so every probe and download carries the page context.
+async function sessionOpts(referer, urls, incognito) {
+  const s = await getSettings();
+  let cookies = s.useBrowserSession ? "auto" : null;
+  // The helper can read Firefox's cookie file itself. Chrome encrypts its own,
+  // so there the extension hands over the ones of the sites involved.
+  if (cookies && api.cookies) cookies = incognito ? null : await cookiesFor(urls);
+  return { referer: referer || null, cookies };
+}
+
+async function cookiesFor(urls) {
+  const found = new Map();
+  for (const url of new Set(urls.filter((u) => /^https?:/.test(u || "")))) {
+    for (const c of await api.cookies.getAll({ url }).catch(() => [])) {
+      found.set(`${c.domain}|${c.path}|${c.name}`, {
+        domain: c.domain, path: c.path, name: c.name, value: c.value,
+        secure: c.secure, expires: c.expirationDate ? Math.round(c.expirationDate) : null,
+      });
+    }
+  }
+  return [...found.values()];
+}
+
+async function cmdProbe({ url, force, referer }, { page, pageTitle, streams, incognito }) {
+  const key = `${url}|${(await getSettings()).useBrowserSession ? "s" : "-"}`;
+  const hit = probeCache.get(key);
+  if (hit && !force && Date.now() - hit.at < PROBE_TTL_MS) {
+    return { ok: true, info: hit.data, cached: true };
+  }
+  const ask = async () => rpc("probe", { url, page, pageTitle, streams, ...(await sessionOpts(referer, [url, page], incognito)) }, 180000);
+  let res;
+  try {
+    res = await ask();
+  } catch (e) {
+    if (!e.crashed && !(await updatedAfterFailure())) throw e;
+    res = await ask();
+  }
+  // A guess depends on what the page happened to have loaded by now.
+  if (!res.info.guess) probeCache.set(key, { at: Date.now(), data: res.info });
+  return { ok: true, info: res.info };
+}
+
+async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outdir, incognito, page, pageTitle, streams, stream }) {
+  const s = await getSettings();
+  const jobId = `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const job = {
+    id: jobId, url, mode, quality, tabId: tabId ?? null,
+    title: titleHint || null, status: "queued", percent: 0, speed: null, eta: null,
+    stage: "starting", file: null, error: null, startedAt: Date.now(),
+    // Fixed now, so a resumed download goes back to the same folder.
+    outdir: outdir || s.downloadDir || null,
+    referer, titleHint, page, pageTitle, streams, stream, retried: false, stopping: null, temps: [], incognito: !!incognito,
+  };
+  jobs.set(jobId, job);
+  broadcastJob(job);
+  if (s.openManagerOnStart) openManager();
+  return startJob(job);
+}
+
+async function startJob(job) {
+  const { id: jobId, url, mode, quality } = job;
+  try {
+    await rpc("download", {
+      jobId, url, mode, quality,
+      outdir: job.outdir,
+      titleHint: job.titleHint || null,
+      page: job.page, pageTitle: job.pageTitle, streams: job.streams, stream: job.stream,
+      ...(await sessionOpts(job.referer, [url, job.page], job.incognito)),
+    }, 30000);
+  } catch (e) {
+    job.status = "error";
+    job.stage = "error";
+    job.error = String(e.message || e);
+    broadcastJob(job);
+    return { ok: false, jobId, error: job.error };
+  }
+  return { ok: true, jobId };
+}
+
+function settleStopped(job) {
+  job.status = job.stage = job.stopping === "pause" ? "paused" : "canceled";
+  job.stopping = null;
+  job.error = null;
+  if (job.status === "canceled") discardTemps(job);
+  broadcastJob(job);
+  restartIfIdle();
+}
+
+function discardTemps(job) {
+  const paths = job.temps || [];
+  job.temps = [];
+  if (paths.length) rpc("discard", { paths }, 15000).catch(() => {});
+}
+
+// how: "pause" keeps the partial files, "cancel" deletes them.
+async function cmdStop(jobId, how) {
+  const job = jobs.get(jobId);
+  if (!job) return { ok: false };
+  if (!isActive(job)) {
+    if (how === "cancel" && (job.status === "paused" || job.status === "error")) {
+      job.stopping = how;
+      settleStopped(job);
+    }
+    return { ok: true };
+  }
+  job.stopping = how;
+  job.stage = how === "pause" ? "pausing" : "canceling";
+  broadcastJob(job);
+  let running = false;
+  try {
+    running = (await rpc("cancel", { jobId, keep: how === "pause" }, 10000)).active;
+  } catch { /* helper gone: nothing is running */ }
+  // Otherwise the helper says when it has really let go of the files.
+  if (!running && job.stopping) settleStopped(job);
+  return { ok: true };
+}
+
+// Resume and retry are the same thing: yt-dlp continues from the partial files.
+async function cmdResume(jobId) {
+  const job = jobs.get(jobId);
+  if (!job || isActive(job) || job.status === "done") return { ok: false };
+  Object.assign(job, { status: "queued", stage: "starting", error: null, retried: false, revived: false });
+  broadcastJob(job);
+  return startJob(job);
+}
+
+// Drops entries from the list. Finished files stay on disk.
+async function cmdRemove(ids) {
+  for (const id of ids) {
+    const job = jobs.get(id);
+    if (!job) continue;
+    if (isActive(job)) await cmdStop(id, "cancel");
+    else discardTemps(job);
+    jobs.delete(id);
+    lastSaved.delete(id);
+  }
+  saveJobs();
+  updateBadge();
+  api.runtime.sendMessage({ type: "vg:jobsRemoved", ids }).catch(() => {});
+  return { ok: true };
+}
+
+async function openManager() {
+  const url = api.runtime.getURL("manager/manager.html");
+  const tab = (await api.tabs.query({})).find((t) => t.url === url);
+  if (tab) {
+    await api.tabs.update(tab.id, { active: true });
+    await api.windows.update(tab.windowId, { focused: true });
+  } else {
+    try { await api.windows.create({ url, type: "popup", width: 960, height: 600 }); }
+    catch { await api.tabs.create({ url }); }
+  }
+  return { ok: true };
+}
+
+async function pickFolder() {
+  const s = await getSettings();
+  const res = await rpc("pickFolder", { initial: s.lastPickedDir || s.downloadDir || null }, 3600000);
+  if (res.path) await setSettings({ lastPickedDir: res.path });
+  return { ok: true, path: res.path };
+}
+
+/* ------------------------------------------------------------------ *
+ * Message router
+ * ------------------------------------------------------------------ */
+
+api.runtime.onMessage.addListener((msg, sender) => {
+  if (!msg || typeof msg.type !== "string") return;
+
+  switch (msg.type) {
+    case "vg:status":
+      return cmdStatus(msg.force);
+
+    case "vg:pageTarget":
+      return pageTarget(msg.tabId).then((target) => ({ ok: true, target }))
+        .catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:probe":
+      return videoContext(msg, sender).then((ctx) => cmdProbe(msg, ctx))
+        .catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:download":
+      return videoContext(msg, sender).then((ctx) => cmdDownload({
+        url: msg.url,
+        mode: msg.mode === "mp3" ? "mp3" : "mp4",
+        quality: msg.quality,
+        // The page a stream was loaded by, which is not always this one.
+        referer: (ctx.picked && ctx.picked.page) || msg.referer,
+        titleHint: ctx.picked ? ctx.pageTitle : null,
+        stream: ctx.picked ? ctx.picked.kind : null,
+        page: ctx.page, pageTitle: ctx.pageTitle, streams: ctx.streams,
+        outdir: msg.outdir,
+        incognito: sender.tab ? sender.tab.incognito : msg.incognito,
+        tabId: ctx.tabId,
+      }));
+
+    case "vg:sniffed":
+      return videoContext(msg, sender).then((ctx) => ({ ok: true, media: ctx.media }));
+
+    case "vg:cancel":
+      return jobsReady.then(() => cmdStop(msg.jobId, "cancel"));
+
+    case "vg:pause":
+      return jobsReady.then(() => cmdStop(msg.jobId, "pause"));
+
+    case "vg:resume":
+      return jobsReady.then(() => cmdResume(msg.jobId));
+
+    case "vg:remove":
+      return jobsReady.then(() => cmdRemove(msg.ids));
+
+    case "vg:jobs":
+      return jobsReady.then(() => ({
+        ok: true,
+        jobs: [...jobs.values()].sort((a, b) => b.startedAt - a.startedAt)
+          .slice(0, MAX_HISTORY).map(jobView),
+      }));
+
+    case "vg:openManager":
+      return openManager();
+
+    case "vg:pickFolder":
+      return pickFolder().catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:open":
+      return rpc("open", { path: msg.path }, 10000)
+        .then(() => ({ ok: true }))
+        .catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:update":
+      return updateYtdlp(false)
+        .catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:reveal":
+      return rpc("reveal", { path: msg.path }, 10000)
+        .then(() => ({ ok: true }))
+        .catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:settings.get":
+      return getSettings().then((settings) => ({ ok: true, settings }));
+
+    case "vg:settings.set":
+      return setSettings(msg.patch || {}).then((settings) => ({ ok: true, settings }));
+
+    default:
+      return;
+  }
+});
+
+api.runtime.onInstalled.addListener(() => { cmdStatus(true); });

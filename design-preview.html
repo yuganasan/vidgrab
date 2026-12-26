@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>VidGrab overlay preview</title>
+<style>
+
+:host { all: initial; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+.root {
+  position: fixed;
+  z-index: 2147483000;
+  font: 500 12px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #f4f5f8;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px);
+  transition: opacity .16s ease, transform .16s ease, visibility .16s;
+}
+.root.visible { opacity: var(--vg-idle-opacity, .45); visibility: visible; transform: none; }
+.root.visible:hover, .root.visible.open, .root.visible.busy { opacity: 1; }
+
+/* ---- the pill ---- */
+.pill {
+  display: flex;
+  align-items: stretch;
+  height: 32px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(18, 19, 24, .5);
+  border: 1px solid rgba(255, 255, 255, .16);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, .38), inset 0 1px 0 rgba(255, 255, 255, .08);
+  backdrop-filter: blur(14px) saturate(1.5);
+  -webkit-backdrop-filter: blur(14px) saturate(1.5);
+  transition: background .18s ease, border-color .18s ease;
+}
+.root.visible:hover .pill { background: rgba(18, 19, 24, .72); border-color: rgba(255, 255, 255, .26); }
+
+.seg {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0 12px;
+  -webkit-tap-highlight-color: transparent;
+}
+.seg:hover { background: rgba(255, 255, 255, .11); }
+.seg:active { background: rgba(255, 255, 255, .17); }
+.seg:focus-visible { outline: 2px solid #7aa2ff; outline-offset: -3px; }
+
+/* the primary action stays deliberately compact - it is the resting footprint */
+.seg.main { padding: 0 9px; gap: 6px; }
+.seg.more { padding: 0 9px; border-left: 1px solid rgba(255, 255, 255, .18); }
+.root.open .seg.more svg { transform: rotate(180deg); }
+.seg.more svg { transition: transform .18s ease; }
+
+/* label reveals on hover, keeps the resting pill small */
+.label {
+  max-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 0;
+  letter-spacing: .01em;
+  transition: max-width .22s ease, opacity .16s ease;
+}
+.root.visible:hover .label, .root.busy .label { max-width: 130px; opacity: .95; }
+
+/* progress fills the main segment from the left */
+.fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0%;
+  background: linear-gradient(90deg, rgba(91, 140, 255, .55), rgba(123, 77, 255, .55));
+  transition: width .25s ease;
+  pointer-events: none;
+}
+.seg.main > .ico, .seg.main > .label { position: relative; z-index: 1; }
+
+.ico { display: flex; align-items: center; }
+.root.state-done .ico { color: #6ee7a8; }
+.root.state-error .ico { color: #ff8a8a; }
+.root.state-busy .seg.main:hover .ico-normal { display: none; }
+.root.state-busy .seg.main:hover .ico-stop { display: flex; }
+.ico-stop { display: none; }
+
+/* ---- the menu ---- */
+.panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 232px;
+  padding: 6px;
+  border-radius: 14px;
+  background: rgba(18, 19, 24, .84);
+  border: 1px solid rgba(255, 255, 255, .16);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .5), inset 0 1px 0 rgba(255, 255, 255, .07);
+  backdrop-filter: blur(20px) saturate(1.6);
+  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  display: none;
+  max-height: 62vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.panel.up { top: auto; bottom: calc(100% + 8px); }
+.root.open .panel { display: block; }
+.panel::-webkit-scrollbar { width: 8px; }
+.panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,.16); border-radius: 4px; }
+
+.head {
+  padding: 7px 9px 9px;
+  border-bottom: 1px solid rgba(255, 255, 255, .09);
+  margin-bottom: 5px;
+}
+.head .t {
+  font-size: 12px; font-weight: 600; line-height: 1.3;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.head .s { margin-top: 3px; font-size: 10.5px; opacity: .55; font-weight: 500; }
+
+.group { padding: 6px 9px 3px; font-size: 10px; letter-spacing: .09em; text-transform: uppercase; opacity: .5; display: flex; align-items: center; gap: 6px; }
+
+.item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 8px 9px; border: 0; border-radius: 9px;
+  background: transparent; color: inherit; font: inherit; text-align: left;
+  cursor: pointer;
+}
+.item:hover { background: rgba(255, 255, 255, .1); }
+.item:focus-visible { outline: 2px solid #7aa2ff; outline-offset: -2px; }
+.item .name { flex: 1; font-size: 12px; }
+.item .meta { font-size: 10.5px; opacity: .5; font-variant-numeric: tabular-nums; }
+.item .dot { width: 5px; height: 5px; border-radius: 50%; background: #5b8cff; opacity: 0; }
+.item.default .dot { opacity: 1; }
+
+.msg { padding: 10px 9px; font-size: 11.5px; opacity: .65; line-height: 1.45; }
+.msg.err { color: #ff9d9d; opacity: .95; }
+.msg a { color: #9fbcff; }
+
+.sep { height: 1px; background: rgba(255, 255, 255, .09); margin: 5px 0; }
+
+.spin {
+  width: 13px; height: 13px; border-radius: 50%;
+  border: 2px solid rgba(255,255,255,.22); border-top-color: rgba(255,255,255,.8);
+  animation: vgspin .7s linear infinite;
+}
+@keyframes vgspin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2s; } .root, .fill, .label { transition: none; } }
+
+
+/* --- preview scaffolding only, not part of the extension --- */
+body { margin:0; background:#0c0d11; font:500 13px/1.4 system-ui,"Segoe UI",Roboto,sans-serif; color:#eceef4; padding:28px; }
+h1 { font-size:15px; font-weight:650; margin:0 0 22px; letter-spacing:.01em; }
+h2 { font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.09em; color:rgba(236,238,244,.45); margin:0 0 9px; }
+.grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:26px; max-width:960px; }
+.stage { position:relative; aspect-ratio:16/9; border-radius:12px; overflow:hidden;
+  background:
+    radial-gradient(120% 90% at 25% 20%, #3a6ea8 0%, transparent 55%),
+    radial-gradient(110% 80% at 78% 72%, #8a5a2b 0%, transparent 60%),
+    linear-gradient(160deg,#16324d,#2b1c2e);
+  border:1px solid rgba(255,255,255,.08); }
+.stage.tall { aspect-ratio:9/16; max-height:420px; margin:0 auto; }
+.stage::after { content:"video"; position:absolute; inset:auto 0 12px 0; text-align:center;
+  font-size:10px; letter-spacing:.16em; text-transform:uppercase; color:rgba(255,255,255,.28); }
+.stage .root { position:absolute; top:12px; right:12px; left:auto; }
+.stage.open { overflow:visible; }
+.note { margin-top:8px; font-size:11.5px; color:rgba(236,238,244,.5); }
+</style></head>
+<body>
+<h1>VidGrab — overlay states (rendered from the shipping CSS)</h1>
+<div class="grid">
+
+  <div>
+    <h2>Resting — 45% opacity, no hover</h2>
+    <div class="stage">
+<div class="root visible ">
+  <div class="pill">
+    <button class="seg main" type="button">
+      <span class="ico ico-normal"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/></svg></span><span class="label">Download</span>
+      <span class="fill" style="width:0%"></span>
+    </button>
+    <button class="seg more" type="button"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+  </div>
+  <div class="panel"></div>
+</div></div>
+    <div class="note">Compact. Icon + caret only, so it never covers the frame.</div>
+  </div>
+
+  <div>
+    <h2>Hover — label reveals, opacity 100%</h2>
+    <div class="stage">
+<div class="root visible hovered">
+  <div class="pill">
+    <button class="seg main" type="button">
+      <span class="ico ico-normal"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/></svg></span><span class="label">Download</span>
+      <span class="fill" style="width:0%"></span>
+    </button>
+    <button class="seg more" type="button"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+  </div>
+  <div class="panel"></div>
+</div></div>
+    <div class="note">Left half = one click, best-quality MP4. Right half = the menu.</div>
+  </div>
+
+  <div>
+    <h2>Downloading — progress fills the pill</h2>
+    <div class="stage">
+<div class="root visible busy state-busy hovered">
+  <div class="pill">
+    <button class="seg main" type="button">
+      <span class="ico ico-normal"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/></svg></span><span class="label">64%</span>
+      <span class="fill" style="width:64%"></span>
+    </button>
+    <button class="seg more" type="button"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+  </div>
+  <div class="panel"></div>
+</div></div>
+    <div class="note">Click again to cancel. Shows Merging… / Converting… near the end.</div>
+  </div>
+
+  <div>
+    <h2>Done</h2>
+    <div class="stage">
+<div class="root visible state-done hovered">
+  <div class="pill">
+    <button class="seg main" type="button">
+      <span class="ico ico-normal" style="color:#6ee7a8"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5.5 5.5L20 7"/></svg></span><span class="label">Saved</span>
+      <span class="fill" style="width:100%"></span>
+    </button>
+    <button class="seg more" type="button"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+  </div>
+  <div class="panel"></div>
+</div></div>
+    <div class="note">Reverts to resting after a few seconds.</div>
+  </div>
+
+  <div style="grid-column:1/-1">
+    <h2>Menu open — quality picker</h2>
+    <div class="stage open">
+      <div class="root visible open">
+        <div class="pill">
+          <button class="seg main" type="button">
+            <span class="ico ico-normal"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/></svg></span><span class="label">Download</span>
+            <span class="fill" style="width:0%"></span>
+          </button>
+          <button class="seg more" type="button"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+        </div>
+        <div class="panel" style="display:block">
+  <div class="head">
+    <div class="t">Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film</div>
+    <div class="s">Blender  ·  10:35</div>
+  </div>
+  <div class="group"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 10h18M8 5v14M16 5v14"/></svg><span>Video · MP4</span></div>
+  <button class="item default"><span class="dot"></span><span class="name">Best available</span><span class="meta">2160p</span></button>
+  <button class="item"><span class="dot"></span><span class="name">2160p 60</span><span class="meta">1.3 GB</span></button>
+  <button class="item"><span class="dot"></span><span class="name">1440p 60</span><span class="meta">461 MB</span></button>
+  <button class="item"><span class="dot"></span><span class="name">1080p 60</span><span class="meta">255 MB</span></button>
+  <button class="item"><span class="dot"></span><span class="name">720p 60</span><span class="meta">153 MB</span></button>
+  <button class="item"><span class="dot"></span><span class="name">480p</span><span class="meta">78 MB</span></button>
+  <div class="sep"></div>
+  <div class="group"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l10-2v13"/><circle cx="6.5" cy="18" r="2.8"/><circle cx="16.5" cy="16" r="2.8"/></svg><span>Audio · MP3</span></div>
+  <button class="item"><span class="dot"></span><span class="name">320 kbps</span><span class="meta">24 MB</span></button>
+  <button class="item default"><span class="dot"></span><span class="name">192 kbps</span><span class="meta">15 MB</span></button>
+  <button class="item"><span class="dot"></span><span class="name">128 kbps</span><span class="meta">10 MB</span></button></div>
+      </div>
+    </div>
+    <div class="note">Every resolution the source actually offers, with sizes. Blue dot marks your saved default.</div>
+  </div>
+
+</div>
+
+<script>
+  // The label only expands on :hover in the real CSS; force it for the static shots.
+  for (const el of document.querySelectorAll(".root.hovered, .root.open")) {
+    el.querySelectorAll(".label").forEach(l => { l.style.maxWidth = "130px"; l.style.opacity = ".95"; });
+    el.style.opacity = "1";
+    const p = el.querySelector(".pill");
+    p.style.background = "rgba(18,19,24,.72)";
+    p.style.borderColor = "rgba(255,255,255,.26)";
+  }
+</script>
+</body></html>

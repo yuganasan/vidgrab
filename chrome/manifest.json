@@ -1,0 +1,53 @@
+{
+  "manifest_version": 3,
+  "name": "VidGrab",
+  "description": "Download video from almost any site as MP4 or MP3, in the quality you pick.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA156gjSB9CNF6doZJdTDf8NuWygCzl8SGvuIN8V1OZVvvKhH6InkwtG+MWDAuqVbw5CNGDiS1QJnPfqB1aisjWpYifEZljDXtiMQX6t2cGi3RrWjeB4nZft6h1FT0u3byrJYiw0GAVw7E1I7jcyvPJkTe+1IWuwOkmea7EdkgZ+9GdeTzzFW/gFe1XVKa7AUQvjolgmC9einNmCkhtUrzZKslzSAbVUF4IvjJLdqfQmyLGiMn+O+H05fzePJ7FEyvIJND7NdrD4ylfvmBxpHMmWasaNfVbx6itxbKudshkG/wH0rzb+qwBJqyH0CFITWtb2GhH1NNIhl4pRQutHddWQIDAQAB",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "tabs",
+    "notifications",
+    "webRequest",
+    "cookies"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "exclude_matches": [
+        "https://challenges.cloudflare.com/*",
+        "*://*/cdn-cgi/challenge-platform/*"
+      ],
+      "js": [
+        "compat.js",
+        "content/overlay.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_origin_as_fallback": true
+    }
+  ],
+  "action": {
+    "default_title": "VidGrab",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

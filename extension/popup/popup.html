@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>VidGrab</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <img src="../icons/icon.svg" alt="" width="20" height="20">
+      <span>VidGrab</span>
+    </div>
+    <button id="open-manager" class="ghost labeled" type="button">All downloads</button>
+    <button id="tab-settings" class="ghost" type="button" title="Settings" aria-label="Settings">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"
+           stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3.2"/>
+        <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.33-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.03a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/>
+      </svg>
+    </button>
+  </header>
+
+  <!-- Helper not installed -->
+  <section id="setup" class="card warn" hidden>
+    <h2>Helper app not running</h2>
+    <p id="setup-msg">VidGrab needs its small local helper (yt-dlp + ffmpeg) to fetch and convert media.</p>
+    <ol class="steps">
+      <li>Install <code>yt-dlp</code> and <code>ffmpeg</code>.</li>
+      <li>Run <code>python native/install_host.py</code> from the VidGrab folder
+        (again if you have moved the folder).</li>
+      <li>Restart the browser, then press Recheck.</li>
+    </ol>
+    <button id="recheck" class="primary" type="button">Recheck</button>
+  </section>
+
+  <!-- Main -->
+  <main id="main" hidden>
+    <section class="card media">
+      <div class="thumb" id="thumb" aria-hidden="true"></div>
+      <div class="meta">
+        <div class="title" id="title">Reading page…</div>
+        <div class="sub" id="sub"></div>
+      </div>
+    </section>
+
+    <div class="tabs" role="tablist">
+      <button class="tab active" id="mode-mp4" role="tab" aria-selected="true" type="button">MP4 · Video</button>
+      <button class="tab" id="mode-mp3" role="tab" aria-selected="false" type="button">MP3 · Audio</button>
+    </div>
+
+    <section class="card list" id="quality-list" role="listbox" aria-label="Quality"></section>
+
+    <button id="go" class="primary big" type="button" disabled>
+      <span id="go-label">Download</span>
+    </button>
+
+    <section class="jobs" id="jobs"></section>
+  </main>
+
+  <!-- Settings -->
+  <section id="settings" class="pane" hidden>
+    <button id="back" class="ghost back" type="button">‹ Back</button>
+
+    <label class="field switch">
+      <span>Show the button on videos</span>
+      <input type="checkbox" id="s-overlay">
+    </label>
+
+    <label class="field">
+      <span>Resting opacity <b id="s-opacity-val">45%</b></span>
+      <input type="range" id="s-opacity" min="15" max="100" step="5">
+    </label>
+
+    <div class="field" id="pos-field" hidden>
+      <button id="pos-reset" class="secondary" type="button">Put the button back in its usual place</button>
+    </div>
+
+    <label class="field">
+      <span>One-click quality (the left half of the pill)</span>
+      <select id="s-quality">
+        <option value="best">Best available</option>
+        <option value="2160">2160p</option>
+        <option value="1440">1440p</option>
+        <option value="1080">1080p</option>
+        <option value="720">720p</option>
+        <option value="480">480p</option>
+        <option value="360">360p</option>
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Default MP3 bitrate</span>
+      <select id="s-bitrate">
+        <option value="320">320 kbps</option>
+        <option value="192">192 kbps</option>
+        <option value="128">128 kbps</option>
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Save to folder</span>
+      <input type="text" id="s-dir" spellcheck="false" placeholder="(default) Downloads\VidGrab">
+    </label>
+
+    <label class="field switch">
+      <span>Open the downloads window when a download starts</span>
+      <input type="checkbox" id="s-manager">
+    </label>
+
+    <label class="field switch">
+      <span>Notify when a download finishes</span>
+      <input type="checkbox" id="s-notify">
+    </label>
+
+    <label class="field switch">
+      <span>Use browser session<br><small>Lets the helper read this browser's cookies so
+        logged-in and age-gated videos work. Off by default.</small></span>
+      <input type="checkbox" id="s-session">
+    </label>
+
+    <div class="field">
+      <button id="update" class="primary" type="button">Update yt-dlp now</button>
+      <small id="update-msg">Updates itself daily.</small>
+    </div>
+
+    <p class="hint" id="caps"></p>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

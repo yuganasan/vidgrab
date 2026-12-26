@@ -1,0 +1,55 @@
+{
+  "manifest_version": 2,
+  "name": "VidGrab",
+  "version": "1.5.0",
+  "description": "Download video from almost any site as MP4 or MP3, in the quality you pick.",
+
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "vidgrab@local",
+      "strict_min_version": "115.0"
+    }
+  },
+
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "tabs",
+    "notifications",
+    "webRequest",
+    "<all_urls>"
+  ],
+
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "exclude_matches": [
+        "https://challenges.cloudflare.com/*",
+        "*://*/cdn-cgi/challenge-platform/*"
+      ],
+      "js": ["content/overlay.js"],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+
+  "browser_action": {
+    "default_title": "VidGrab",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "48": "icons/icon.svg",
+      "96": "icons/icon.svg"
+    }
+  },
+
+  "icons": {
+    "48": "icons/icon.svg",
+    "96": "icons/icon.svg"
+  }
+}
