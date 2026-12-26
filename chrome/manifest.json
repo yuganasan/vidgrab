@@ -10,7 +10,8 @@
     "tabs",
     "notifications",
     "webRequest",
-    "cookies"
+    "cookies",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>"

@@ -34,6 +34,17 @@
     <button id="recheck" class="primary" type="button">Recheck</button>
   </section>
 
+  <!-- Updates: only ever installed from here, unless the setting says otherwise -->
+  <section id="offer" class="card offer" hidden>
+    <h2>Update available</h2>
+    <ul id="offer-list"></ul>
+    <p id="offer-note"></p>
+    <div class="row">
+      <button id="offer-yes" class="primary" type="button">Update</button>
+      <button id="offer-no" class="ghost labeled" type="button">Not now</button>
+    </div>
+  </section>
+
   <!-- Main -->
   <main id="main" hidden>
     <section class="card media">
@@ -120,8 +131,20 @@
     </label>
 
     <div class="field">
-      <button id="update" class="primary" type="button">Update yt-dlp now</button>
-      <small id="update-msg">Updates itself daily.</small>
+      <button id="update" class="primary" type="button">Check for updates</button>
+      <small id="update-msg">Looks for updates once a day.</small>
+    </div>
+
+    <label class="field switch">
+      <span>Install updates without asking<br><small>Off: VidGrab shows what is new and waits for
+        you to press Update.</small></span>
+      <input type="checkbox" id="s-auto">
+    </label>
+
+    <div class="field">
+      <button id="open-log" class="secondary" type="button">Show the log file</button>
+      <button id="copy-report" class="secondary" type="button">Copy recent errors</button>
+      <small id="log-msg">Every error has a code such as VG-4F9A21; the log has the details.</small>
     </div>
 
     <p class="hint" id="caps"></p>

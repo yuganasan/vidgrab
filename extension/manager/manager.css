@@ -87,6 +87,11 @@ tbody tr[aria-selected="true"] { background: rgba(91, 140, 255, .16); }
 .d-head { min-width: 0; }
 h1 { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #d-status { font-size: 12px; color: var(--dim); overflow-wrap: anywhere; max-height: 4.2em; overflow-y: auto; }
+#d-report {
+  margin-top: 6px; padding: 4px 9px; border: 1px solid var(--line); border-radius: 7px;
+  background: transparent; color: inherit; font: 600 11px inherit; cursor: pointer;
+}
+#d-report:hover { border-color: rgba(255, 255, 255, .28); }
 #detail.s-error #d-status { color: var(--bad); }
 .d-grid { display: flex; gap: 20px; }
 dl { flex: 1; min-width: 0; display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 3px 10px; font-size: 12px; align-content: start; }

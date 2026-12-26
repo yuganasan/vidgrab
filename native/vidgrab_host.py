@@ -33,6 +33,7 @@ import glob
 import hashlib
 import json
 import os
+import platform
 import re
 import struct
 import subprocess
@@ -40,9 +41,12 @@ import sys
 import threading
 import time
 
+import self_update
+import updates
+import vlog
 import ytdlp_update
 
-HOST_VERSION = "1.5.0"
+HOST_VERSION = "1.6.0"
 
 # ---------------------------------------------------------------------------
 # Wire
@@ -92,8 +96,23 @@ def read_message():
     return json.loads(body.decode("utf-8"))
 
 
-def log(*parts):
-    print("[vidgrab]", *parts, file=sys.stderr, flush=True)
+CONTEXT = threading.local()   # .ref: which download or lookup this thread works on
+
+
+def log(*parts, level="INFO"):
+    vlog.write(level, " ".join(str(p) for p in parts), getattr(CONTEXT, "ref", None),
+               getattr(CONTEXT, "private", False))
+
+
+def failed(what, exc, message):
+    """Log an exception. Returns the message for the user, with its log code."""
+    code = vlog.failure(what, exc, getattr(CONTEXT, "ref", None), getattr(CONTEXT, "private", False))
+    return f"{message[:400]} ({code})"
+
+
+# "python -c" and Windows' search for programs look in the current folder first.
+# The browser decides what that is, so do not stay in it.
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +206,8 @@ def default_dir():
 def resolve_outdir(requested):
     d = requested.strip() if isinstance(requested, str) and requested.strip() else default_dir()
     d = os.path.expanduser(d)
+    if not os.path.isabs(d):
+        raise RuntimeError("The download folder has to be a full path.")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -304,7 +325,8 @@ def origin_of(url):
 def session_opts(cand, cookies=None):
     """Page context that turns 403 / login-required into a real download."""
     # YouTube needs a JavaScript runtime; yt-dlp only looks for deno by default.
-    opts = {"js_runtimes": {"deno": {}, "node": {}}}
+    opts = {"js_runtimes": {"deno": {}, "node": {}},
+            "logger": vlog.YtdlpLogger(getattr(CONTEXT, "ref", None), getattr(CONTEXT, "private", False))}
     referer = cand["referer"]
     if referer:
         headers = {"Referer": referer}
@@ -344,7 +366,7 @@ def common_opts(outdir, title_hint=None):
         "noplaylist": True,
         "playlist_items": "1",   # the page's other videos are not wanted
         "socket_timeout": 20,
-        "outtmpl": os.path.join(outdir, template),
+        "outtmpl": os.path.join(outdir.replace("%", "%%"), template),
         "windowsfilenames": sys.platform == "win32",
         "restrictfilenames": False,
         "quiet": True,
@@ -550,7 +572,7 @@ def try_each(cands, attempt, give_up=lambda exc: False):
         except Exception as exc:  # noqa: BLE001
             if give_up(exc):
                 raise
-            log("no luck with", cand["url"][:200], "-", str(exc)[:200])
+            log("no luck with", cand["url"], "-", f"{type(exc).__name__}: {str(exc)[:500]}", level="WARN")
             errors.append(exc)
     telling = [e for e in errors if "Unsupported URL" not in str(e)]
     if telling:
@@ -975,7 +997,9 @@ def download_bin(job_id, cand, mode, quality, outdir, cookies=None, title_hint=N
 
 
 def run_download(job_id, url, mode, quality, outdir, referer=None, cookies=None, title_hint=None,
-                 page=None, streams=None, stream=None, page_title=None):
+                 page=None, streams=None, stream=None, page_title=None, private=False):
+    CONTEXT.ref, CONTEXT.private = job_id, private
+    log("download", mode, quality, url, "on", page)
     temps = []   # output paths touched so far, to clean up or resume later
     seen = {"bytes": 0}
 
@@ -1018,8 +1042,7 @@ def run_download(job_id, url, mode, quality, outdir, referer=None, cookies=None,
             message = str(exc)
             if HAVE_LIB and yt_dlp and isinstance(exc, yt_dlp.utils.DownloadError):
                 message = clean_error(message) or message
-            log("job failed:", message)
-            details = {"error": message[:400], "temps": temps}
+            details = {"error": failed("download failed", exc, message), "temps": temps}
 
     # Forget the job before announcing it: the extension may resume it, under
     # the same id, the moment it hears.
@@ -1027,6 +1050,10 @@ def run_download(job_id, url, mode, quality, outdir, referer=None, cookies=None,
         CANCELED.pop(job_id, None)
         ACTIVE.discard(job_id)
         PROCS.pop(job_id, None)
+    if event == "done":
+        log("saved,", details["total"], "bytes")
+    elif details.get("canceled"):
+        log(details["error"])
     emit(job_id, event, **details)
 
 
@@ -1093,38 +1120,65 @@ def pick_folder(initial):
 
 
 def update_loop():
-    """Daily yt-dlp check, for as long as the browser keeps the host open."""
+    """Daily look for a new yt-dlp and VidGrab. Installing is up to the user."""
     time.sleep(10)   # let the request that started us go first
     while True:
-        if ytdlp_update.due():
-            res = ytdlp_update.check(ytdlp_version())
-            log("yt-dlp check:", res)
-            if res["updated"]:
-                send({"event": "ytdlp-updated", "version": res["version"]})
+        if updates.due():
+            log("update check:", updates.look().get("error") or "ok")
+            send({"event": "updates-checked"})
         time.sleep(1800)
+
+
+def about():
+    return {
+        "hostVersion": HOST_VERSION,
+        "python": sys.version.split()[0],
+        "ytdlp": ytdlp_version(),
+        "ffmpeg": bool(FFMPEG_BIN),
+        "extension": self_update.extension_version(),   # the Chrome one, on disk
+        "extensionDir": os.path.join(self_update.HOME, self_update.EXTENSION),
+        "defaultDir": default_dir(),
+    }
+
+
+def summary():
+    return (f"VidGrab helper {HOST_VERSION}, yt-dlp {ytdlp_version()}, ffmpeg {'yes' if FFMPEG_BIN else 'NO'}, "
+            f"Python {sys.version.split()[0]}, {platform.platform()}")
+
+
+def web(address):
+    """yt-dlp also takes search terms and file names. Pages may only name web addresses."""
+    return address if isinstance(address, str) and re.match(r"https?://[^\s/]", address, re.I) else None
+
+
+def request_of(msg):
+    """The parts that a lookup and a download have in common, checked."""
+    url = web(msg.get("url"))
+    if not url:
+        raise RuntimeError("This is not a web address, so there is nothing to download.")
+    streams = [s for s in msg.get("streams") or [] if isinstance(s, dict) and web(s.get("url"))]
+    return {"url": url, "referer": web(msg.get("referer")), "page": web(msg.get("page")),
+            "cookies": msg.get("cookies"), "streams": streams, "page_title": msg.get("pageTitle")}
 
 
 def handle(msg):
     rpc = msg.get("rpc")
     command = msg.get("command")
+    CONTEXT.ref = msg.get("jobId") or (f"p{rpc}-{os.getpid()}" if command == "probe" else None)
+    CONTEXT.private = bool(msg.get("private"))
 
     try:
         if command == "hello":
-            send({"rpc": rpc, "ok": True,
-                  "hostVersion": HOST_VERSION,
-                  "python": sys.version.split()[0],
-                  "ytdlp": ytdlp_version(),
-                  "ffmpeg": bool(FFMPEG_BIN),
-                  "ytdlpCheck": ytdlp_update.read_state(),
-                  "defaultDir": default_dir()})
+            send({"rpc": rpc, "ok": True, **about()})
 
         elif command == "probe":
-            send({"rpc": rpc, "ok": True,
-                  "info": probe(msg["url"], msg.get("referer"), msg.get("cookies"), msg.get("page"),
-                                msg.get("streams"), msg.get("pageTitle"))})
+            send({"rpc": rpc, "ok": True, "info": probe(**request_of(msg))})
 
         elif command == "download":
             job_id = msg["jobId"]
+            req = request_of(msg)
+            quality = msg.get("quality") or "best"
+            quality = quality if quality == "best" else int(quality)
             outdir = resolve_outdir(msg.get("outdir"))
             if msg.get("mode") == "mp3" and not FFMPEG_BIN:
                 raise RuntimeError("ffmpeg is required for MP3 output but was not found on PATH.")
@@ -1133,9 +1187,9 @@ def handle(msg):
             send({"rpc": rpc, "ok": True})
             threading.Thread(
                 target=run_download,
-                args=(job_id, msg["url"], msg.get("mode", "mp4"), msg.get("quality", "best"),
-                      outdir, msg.get("referer"), msg.get("cookies"), msg.get("titleHint"),
-                      msg.get("page"), msg.get("streams"), msg.get("stream"), msg.get("pageTitle")),
+                args=(job_id, req["url"], msg.get("mode", "mp4"), quality,
+                      outdir, req["referer"], req["cookies"], msg.get("titleHint"),
+                      req["page"], req["streams"], msg.get("stream"), req["page_title"], CONTEXT.private),
                 daemon=True,
             ).start()
 
@@ -1165,11 +1219,37 @@ def handle(msg):
         elif command == "pickFolder":
             send({"rpc": rpc, "ok": True, "path": pick_folder(msg.get("initial"))})
 
-        elif command == "update":
-            if msg.get("onFailure") and not ytdlp_update.due(on_failure=True):
-                send({"rpc": rpc, "ok": True, "updated": False})
-            else:
-                send({"rpc": rpc, "ok": True, **ytdlp_update.check(ytdlp_version())})
+        elif command == "updates":
+            # On demand, after a failure, or just whatever the last check found.
+            if msg.get("force") or (msg.get("onFailure") and updates.due(on_failure=True)):
+                updates.look()
+            send({"rpc": rpc, "ok": True,
+                  "updates": updates.offers(msg.get("browser"), msg.get("extension"), HOST_VERSION, ytdlp_version())})
+
+        elif command == "install":
+            log("the user agreed to install: yt-dlp", msg.get("ytdlp"), "VidGrab", msg.get("app"))
+            done = updates.install(msg.get("browser"), msg.get("extension"), HOST_VERSION,
+                                   msg.get("ytdlp"), msg.get("app"))
+            log("installed:", done)
+            send({"rpc": rpc, "ok": True, **done})
+
+        elif command == "update":   # asked by extensions older than 1.6
+            if not msg.get("onFailure"):
+                raise RuntimeError("Install the new version of the VidGrab add-on first.")
+            send({"rpc": rpc, "ok": True, "updated": False})
+
+        elif command == "log":
+            vlog.write("ERROR" if msg.get("error") else "INFO", "extension: " + str(msg.get("text"))[:4000],
+                       msg.get("jobId"))
+            send({"rpc": rpc, "ok": True})
+
+        elif command == "report":
+            about_text = f"{summary()}\nExtension {msg.get('extension')}, {msg.get('userAgent')}"
+            send({"rpc": rpc, "ok": True, "text": vlog.report(about_text, msg.get("jobId"), msg.get("code"))})
+
+        elif command == "openLog":
+            reveal(vlog.FILE)
+            send({"rpc": rpc, "ok": True})
 
         elif command == "reveal":
             reveal(msg.get("path"))
@@ -1179,18 +1259,18 @@ def handle(msg):
             send({"rpc": rpc, "ok": False, "error": f"Unknown command: {command}"})
 
     except Exception as exc:  # noqa: BLE001
-        log("command failed:", command, exc)
-        send({"rpc": rpc, "ok": False, "error": (clean_error(str(exc)) or str(exc))[:400]})
+        message = clean_error(str(exc)) or str(exc) or type(exc).__name__
+        send({"rpc": rpc, "ok": False, "error": failed(f"{command} failed", exc, message)})
 
 
 def main():
-    log(f"started (yt-dlp lib={HAVE_LIB}, bin={YTDLP_BIN}, ffmpeg={FFMPEG_BIN})")
+    vlog.start(summary())
     threading.Thread(target=update_loop, daemon=True).start()
     while True:
         try:
             msg = read_message()
         except Exception as exc:
-            log("bad frame:", exc)
+            log("bad frame:", exc, level="ERROR")
             break
         if msg is None:
             break
@@ -1198,6 +1278,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:   # self_update.py asks a new version this before using it
+        send(about())
+        sys.exit(0)
     try:
         main()
     except KeyboardInterrupt:

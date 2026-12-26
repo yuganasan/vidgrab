@@ -15,15 +15,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import urllib.request
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ytdlp")
-STATE = os.path.join(ROOT, "state.json")
+ROOT = os.environ.get("VIDGRAB_YTDLP") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "ytdlp")
 PYPI = "https://pypi.org/pypi/yt-dlp/json"
 
-CHECK_EVERY = 24 * 3600   # routine check
-RETRY_AFTER = 3600        # after a failed check, or when a download fails
 BUILD = 2                 # raise when _install() changes, so that the same
                           # yt-dlp release is installed again the new way
 KEEP = 2                  # current release plus one to fall back on
@@ -46,38 +42,15 @@ def installed():
     return [os.path.join(ROOT, n) for n in sorted(names, key=vkey, reverse=True)]
 
 
-def read_state():
-    try:
-        with open(STATE, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return {}
-
-
-def _write_state(state):
-    os.makedirs(ROOT, exist_ok=True)
-    tmp = f"{STATE}.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    os.replace(tmp, STATE)
-
-
-def due(on_failure=False):
-    state = read_state()
-    outdated = not (installed() and installed()[0].endswith(f"-{BUILD}"))
-    wait = RETRY_AFTER if on_failure or outdated or state.get("error") else CHECK_EVERY
-    age = time.time() - state.get("checkedAt", 0)
-    return age < 0 or age >= wait
-
-
-def _python():
+def python():
     # The host runs under pythonw.exe, which has no usable stdio for pip.
     exe = os.path.join(os.path.dirname(sys.executable), "python.exe")
     return exe if sys.platform == "win32" and os.path.exists(exe) else sys.executable
 
 
 def _run(args, timeout):
-    proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    # cwd: "python -c" and "-m" import from the current folder first.
+    proc = subprocess.run(args, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                           encoding="utf-8", errors="replace",
                           timeout=timeout, creationflags=NO_WINDOW)
     if proc.returncode != 0:
@@ -87,10 +60,14 @@ def _run(args, timeout):
     return proc.stdout.strip()
 
 
-def latest_version():
+def latest_release():
     req = urllib.request.Request(PYPI, headers={"User-Agent": "VidGrab"})
     with urllib.request.urlopen(req, timeout=20) as res:
-        return json.load(res)["info"]["version"]
+        data = json.load(res)
+    version = data["info"]["version"]
+    if not re.fullmatch(r"\d+(\.\d+)+", version):
+        raise RuntimeError("PyPI gave an unexpected version number")
+    return {"version": version, "released": (data.get("urls") or [{}])[0].get("upload_time_iso_8601")}
 
 
 def _folder(version):
@@ -101,15 +78,17 @@ def _install(version):
     final = _folder(version)
     if os.path.isdir(final):
         return
+    if not re.fullmatch(r"\d+(\.\d+)+", version):
+        raise RuntimeError("not a version number")
     os.makedirs(ROOT, exist_ok=True)
     staging = tempfile.mkdtemp(prefix="staging-", dir=ROOT)
     try:
-        _run([_python(), "-m", "pip", "--isolated", "install", "--target", staging,
+        _run([python(), "-m", "pip", "--isolated", "install", "--target", staging,
               "--only-binary", ":all:", "--no-input", "--disable-pip-version-check",
               # curl_cffi comes along because the copy a system happens to have
               # can be old enough to crash the whole process.
               f"yt-dlp[default,curl-cffi]=={version}"], timeout=300)
-        got = _run([_python(), "-c",
+        got = _run([python(), "-c",
                     "import sys; sys.path.insert(0, sys.argv[1]); import yt_dlp; "
                     "yt_dlp.YoutubeDL({'quiet': True}).close(); "
                     "print(yt_dlp.version.__version__)", staging], timeout=90)
@@ -127,23 +106,26 @@ def _install(version):
         shutil.rmtree(old, ignore_errors=True)
 
 
-def check(current):
-    """Install the newest release if it is newer than `current`.
+def is_newer(version, current):
+    """Also true for the same release when it has to be installed again."""
+    return vkey(version) > vkey(current) or (
+        vkey(version) == vkey(current) and not os.path.isdir(_folder(version)))
 
-    Never raises. "updated" means a restart of the host will pick up "version".
-    """
+
+def install(version):
+    """A restart of the host will then use it. Raises when it does not work."""
     with _LOCK:
-        result = {"updated": False, "version": current, "error": None}
-        try:
-            latest = latest_version()
-            if vkey(latest) > vkey(current) or (
-                    vkey(latest) == vkey(current) and not os.path.isdir(_folder(latest))):
-                _install(latest)
-                result.update(updated=True, version=latest)
-        except Exception as exc:  # noqa: BLE001 - offline, no pip, bad release...
-            result["error"] = str(exc)[:300] or type(exc).__name__
-        try:
-            _write_state({"checkedAt": time.time(), "error": result["error"]})
-        except OSError:
-            pass
-        return result
+        _install(version)
+
+
+def check(current):
+    """For install_host.py: get the newest release. Never raises."""
+    result = {"updated": False, "version": current, "error": None}
+    try:
+        latest = latest_release()["version"]
+        if is_newer(latest, current):
+            install(latest)
+            result.update(updated=True, version=latest)
+    except Exception as exc:  # noqa: BLE001 - offline, no pip, bad release...
+        result["error"] = str(exc)[:300] or type(exc).__name__
+    return result

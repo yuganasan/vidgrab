@@ -15,7 +15,9 @@ const els = {
   sQuality: $("s-quality"), sBitrate: $("s-bitrate"), sDir: $("s-dir"), sNotify: $("s-notify"),
   sSession: $("s-session"), sManager: $("s-manager"),
   posField: $("pos-field"), posReset: $("pos-reset"), openManager: $("open-manager"),
-  update: $("update"), updateMsg: $("update-msg"),
+  update: $("update"), updateMsg: $("update-msg"), sAuto: $("s-auto"),
+  offer: $("offer"), offerList: $("offer-list"), offerNote: $("offer-note"),
+  offerYes: $("offer-yes"), offerNo: $("offer-no"),
 };
 
 let settings = null;
@@ -66,7 +68,7 @@ async function boot() {
   caps = status.caps;
   els.setup.hidden = true;
   els.main.hidden = false;
-  renderCaps();
+  lookForUpdates(false).then((text) => { els.updateMsg.textContent = text; renderCaps(); });
 
   await loadTarget();
   renderJobs();
@@ -329,40 +331,105 @@ function fillSettingsForm() {
   els.posField.hidden = !settings.pillPos;
   els.sNotify.checked = settings.notifyOnFinish !== false;
   els.sSession.checked = settings.useBrowserSession === true;
+  els.sAuto.checked = settings.autoUpdate === true;
 }
 
 function renderCaps() {
   if (!caps) return;
+  const own = api.runtime.getManifest().version;
   els.caps.textContent =
-    `Helper ${caps.hostVersion || "?"} · yt-dlp ${caps.ytdlp || "missing"} · ` +
+    `VidGrab ${own} · helper ${caps.hostVersion || "?"} · yt-dlp ${caps.ytdlp || "missing"} · ` +
     `ffmpeg ${caps.ffmpeg ? "ok" : "missing"}` +
     (caps.defaultDir ? `\nDefault folder: ${caps.defaultDir}` : "");
   els.caps.style.whiteSpace = "pre-line";
 
-  const check = caps.ytdlpCheck;
-  if (check && check.checkedAt) {
-    els.updateMsg.textContent = check.error
-      ? `Last update check failed: ${check.error}`
-      : `Updates itself daily. Last checked ${new Date(check.checkedAt * 1000).toLocaleString()}.`;
+  if (globalThis.chrome && chrome.dom && caps.extension && caps.extension !== own) {
+    els.updateMsg.textContent = `Version ${caps.extension} is installed, but the browser is running ${own}. ` +
+      `Restart it. If that does not help, load the extension from ${caps.extensionDir}`;
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * Updates and the log
+ * ------------------------------------------------------------------ */
+
+function item(text, inner = []) {
+  const li = document.createElement("li");
+  li.textContent = text;
+  if (inner.length) {
+    const ul = document.createElement("ul");
+    ul.append(...inner.map((t) => item(t)));
+    li.append(ul);
+  }
+  return li;
+}
+
+function renderOffer(u) {
+  const { app, ytdlp } = u || {};
+  els.offer.hidden = !app && !ytdlp;
+  if (els.offer.hidden) return;
+  const list = [];
+  if (app) list.push(item(`VidGrab ${app.to} (you have ${app.from})`, app.notes));
+  if (ytdlp) {
+    const date = ytdlp.released ? `, released ${new Date(ytdlp.released).toLocaleDateString()}` : "";
+    list.push(item(`yt-dlp ${ytdlp.to}${date} (you have ${ytdlp.from || "none"})`, ["Reads the video sites. Fixes sites that stopped working."]));
+  }
+  els.offerList.replaceChildren(...list);
+  els.offerNote.textContent = [
+    app && app.how.includes("addon") && "The browser will ask once more before it installs the new add-on.",
+    app && app.how.includes("git") && "The helper runs from a git checkout: run git pull there as well.",
+  ].filter(Boolean).join(" ");
+  els.offerYes.disabled = els.offerNo.disabled = false;
+}
+
+async function lookForUpdates(force) {
+  const res = await send({ type: "vg:updates", force });
+  const u = res && res.ok ? res.updates : null;
+  const found = u && (u.app || u.ytdlp);
+  renderOffer(found && (force || !res.snoozed) ? u : null);
+  if (!u) return `Could not look for updates: ${(res && res.error) || "helper not reachable"}`;
+  if (u.error) return `Last check failed: ${u.error}`;
+  const when = u.checkedAt ? ` Last checked ${new Date(u.checkedAt * 1000).toLocaleString()}.` : "";
+  return (found ? "An update is available, see above." : "Everything is up to date.") + when;
 }
 
 els.update.addEventListener("click", async () => {
   els.update.disabled = true;
   els.updateMsg.textContent = "Checking…";
-  const res = await send({ type: "vg:update" });
-  let text;
-  if (!res || !res.ok || res.error) text = `Update failed: ${(res && res.error) || "helper not reachable"}`;
-  else if (!res.updated) text = `Already up to date (${res.version}).`;
-  else if (res.restarted) text = `Updated to ${res.version}.`;
-  else text = `Updated to ${res.version}. It is used once current downloads finish.`;
-  if (res && res.restarted) {
-    const status = await send({ type: "vg:status", force: true });
-    if (status && status.ok) { caps = status.caps; renderCaps(); }
-  }
-  els.updateMsg.textContent = text;
+  els.updateMsg.textContent = await lookForUpdates(true);
   els.update.disabled = false;
 });
+
+els.offerYes.addEventListener("click", async () => {
+  els.offerYes.disabled = els.offerNo.disabled = true;
+  els.offerNote.textContent = "Installing… this can take a minute.";
+  const res = await send({ type: "vg:install" });
+  if (!res || !res.ok) {
+    els.offerNote.textContent = `The update was not installed: ${(res && res.error) || "helper not reachable"}`;
+    els.offerYes.disabled = els.offerNo.disabled = false;
+  } else if (res.addon) {
+    els.offerNote.textContent = "Now confirm the installation in the browser window.";
+  } else {
+    els.offerNote.textContent = res.busy ? "Installed. It starts when the current downloads are finished." : "Installed.";
+  }
+});
+
+els.offerNo.addEventListener("click", () => { els.offer.hidden = true; send({ type: "vg:snooze" }); });
+
+$("open-log").addEventListener("click", async () => {
+  const res = await send({ type: "vg:openLog" });
+  if (!res || !res.ok) $("log-msg").textContent = (res && res.error) || "The helper is not running.";
+});
+
+$("copy-report").addEventListener("click", async () => {
+  const res = await send({ type: "vg:report" });
+  if (res && res.ok) await navigator.clipboard.writeText(res.text);
+  $("log-msg").textContent = res && res.ok
+    ? "Copied. Paste it into a message to whoever is helping you." : (res && res.error) || "The helper is not running.";
+});
+
+addEventListener("error", (e) => send({ type: "vg:logError", text: (e.error && e.error.stack) || e.message }));
+addEventListener("unhandledrejection", (e) => send({ type: "vg:logError", text: (e.reason && e.reason.stack) || String(e.reason) }));
 
 async function patch(p) {
   const res = await send({ type: "vg:settings.set", patch: p });
@@ -390,6 +457,8 @@ els.openManager.addEventListener("click", async () => {
   window.close();
 });
 els.sNotify.addEventListener("change", () => patch({ notifyOnFinish: els.sNotify.checked }));
+els.sAuto.addEventListener("change", () => patch({ autoUpdate: els.sAuto.checked }));
+
 els.sSession.addEventListener("change", async () => {
   await patch({ useBrowserSession: els.sSession.checked });
   if (targetUrl) { await loadTarget(); }   // re-probe: auth often changes what is available

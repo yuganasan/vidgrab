@@ -26,7 +26,8 @@ CHROME_ZIP = os.path.join(ROOT, "VidGrab-Chrome.zip")
 
 SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 SKIP_EXTS = (".bak", ".orig", ".rej", "~")
-HELPER = ("vidgrab_host.py", "install_host.py", "ytdlp_update.py")
+HELPER = ("vidgrab_host.py", "install_host.py", "ytdlp_update.py", "self_update.py",
+          "updates.py", "vlog.py")
 
 
 def read(*parts):
@@ -68,14 +69,17 @@ def write_zip(path, files):
     order = sorted(files, key=lambda n: (n != "manifest.json", n))
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for name in order:
-            z.writestr(name, files[name])
+            # A fixed date, so that the same files always give the same package.
+            info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, files[name])
     print("built %s  (%d files, %d bytes)" % (os.path.basename(path), len(files), os.path.getsize(path)))
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description="Build the VidGrab packages.")
     ap.add_argument("--unpacked", metavar="DIR", help="also write the Chrome extension to DIR")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     firefox = tree("extension")
     chrome = chrome_extension(firefox)

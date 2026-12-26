@@ -382,6 +382,18 @@
   let fill = null, labelEl = null, icoNormal = null;
   let built = false;
 
+  // After an update Chrome leaves the old script in open tabs, cut off from the
+  // extension. The new one takes over, so this one has to get out of the way.
+  const inChrome = !!(globalThis.chrome && chrome.dom);
+  let retired = false;
+  function isRetired() {
+    if (!retired && inChrome && !(chrome.runtime && chrome.runtime.id)) {
+      retired = true;
+      if (hostEl) hostEl.remove();
+    }
+    return retired;
+  }
+
   function buildOverlay() {
     if (built) return;
     built = true;
@@ -390,7 +402,7 @@
     hostEl.id = "vidgrab-overlay-host";
     hostEl.lang = "en";   // or a Turkish page turns "Video" into "VİDEO"
     hostEl.style.cssText = "all:initial;position:static";
-    shadow = hostEl.attachShadow({ mode: "open" });
+    shadow = hostEl.attachShadow({ mode: "closed" });   // the menu shows the download folder
     shadow.innerHTML = `
     <style>${CSS}</style>
     <div class="root" part="root">
@@ -432,8 +444,9 @@
     shadow.querySelector(".pill").addEventListener("pointerdown", onPillDown);
     // After a drag the browser still reports a click on whatever is under the
     // pointer; it must not start a download.
+    // Neither must a click that the page made up.
     root.addEventListener("click", (e) => {
-      if (!suppressClick) return;
+      if (e.isTrusted && !suppressClick) return;
       suppressClick = false;
       e.preventDefault();
       e.stopPropagation();
@@ -646,7 +659,7 @@
    * ---------------------------------------------------------------- */
 
   function onPillDown(e) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !e.isTrusted) return;
     suppressClick = false;
     const box = root.getBoundingClientRect();
     press = {
@@ -753,7 +766,7 @@
   }
 
   document.addEventListener("pointermove", (e) => {
-    if (!settings.overlayEnabled || press) return;
+    if (!settings.overlayEnabled || press || isRetired()) return;
     const now = performance.now();
     if (now - lastMove < MOVE_THROTTLE) return;
     lastMove = now;

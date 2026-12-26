@@ -27,10 +27,14 @@
 
   const browser = {
     runtime: {
+      id: chrome.runtime.id,
       onMessage,
       onInstalled: chrome.runtime.onInstalled,
       get lastError() { return chrome.runtime.lastError; },
       connectNative: (name) => chrome.runtime.connectNative(name),
+      onUpdateAvailable: chrome.runtime.onUpdateAvailable,
+      getManifest: () => chrome.runtime.getManifest(),
+      reload: () => chrome.runtime.reload(),
       getURL: (path) => chrome.runtime.getURL(path),
       // async, so that a page left over from before an extension update gets a
       // rejected promise instead of an exception

@@ -47,7 +47,11 @@ vidgrab/
   native/
     vidgrab_host.py     the helper: native messaging <-> yt-dlp + ffmpeg
     install_host.py     registers the helper with the browsers
-    ytdlp_update.py     keeps yt-dlp up to date
+    updates.py          finds updates, installs the ones you agreed to
+    ytdlp_update.py       ... of yt-dlp
+    self_update.py        ... of VidGrab: checks the signature, tries it out, replaces files
+    vlog.py             the log
+  release.py            makes a signed release
 ```
 
 The extension itself never touches the video streams. It talks over Firefox's
@@ -94,8 +98,7 @@ being downloaded from.
    choose `%USERPROFILE%\VidGrab\chrome-extension`.
 3. Close the browser completely and open it again.
 
-To update, run the `Setup.bat` of the new zip, then press the reload arrow on VidGrab
-in `chrome://extensions`. It cannot be in the Chrome Web Store, which does not accept
+VidGrab offers updates itself, see [Updates](#updates). It cannot be in the Chrome Web Store, which does not accept
 YouTube downloaders.
 
 On macOS and Linux, install the dependencies below, run `python native/install_host.py`
@@ -256,19 +259,20 @@ the `vidgrab` folder, run the installer again.
 
 **`HTTP Error 403: Forbidden`, or only low resolutions work.** Almost always a
 stale yt-dlp. These sites change constantly and yt-dlp ships fixes weekly, so
-VidGrab updates it by itself (see below). To force it, popup → settings →
-*Update yt-dlp now*.
+VidGrab looks for a new one by itself and offers it (see [Updates](#updates)). To look
+right now, popup → settings → *Check for updates*.
 
 This was the single failure hit while building this, and updating fixed it
 completely. If it persists on YouTube specifically, current yt-dlp may need a PO
 token provider — see yt-dlp's wiki on PO tokens.
 
-**How the yt-dlp auto-update works.** The helper checks PyPI once a day, and also
-when a download or lookup fails (at most once an hour), in which case the failed
-request is retried on the new version. Releases go into `native/ytdlp/<version>/`,
-separate from any yt-dlp you installed with pip. A new one is test-imported before
-it is used, and the previous one is kept as a fallback. The code is in
-`native/ytdlp_update.py`.
+**Reading an error.** Every error ends in a code such as `VG-4F9A21`. Select the
+download in the downloads window and press *Copy error report*, or use *Show the log
+file* in the settings: `native/logs/vidgrab.log` has the whole story under that code,
+with every address that was tried and why it failed. `crash.log` next to it is written
+when the helper itself dies. The log stays on your computer. Access tokens in
+addresses, cookies and your user name are left out, and for private windows
+neither addresses nor messages are written.
 
 **MP3 fails but MP4 works.** ffmpeg is not on PATH. The popup's settings pane
 reports `ffmpeg missing` when that is the case.
@@ -279,6 +283,37 @@ settings.
 
 **Nothing downloads on Instagram.** Instagram is the most aggressive of the three
 about blocking non-logged-in extraction. Same cookies answer as above.
+
+---
+
+## Updates
+
+Once a day, and after a failed download (at most once an hour), the helper looks at
+PyPI for a new yt-dlp and in this repository for a new VidGrab. It only looks. The
+popup then says what is new, and nothing is installed until you press **Update**.
+*Install updates without asking* in the settings changes that.
+
+- **VidGrab** releases are signed with a key that is not in this repository. The helper
+  refuses a release whose signature or checksum is wrong, an older version, and one
+  that does not start in a trial run. If replacing the files fails, the old ones are put
+  back. Firefox and Zen get the checked add-on and ask before installing it.
+- **yt-dlp** comes from PyPI into `native/ytdlp/<version>/`, apart from any copy you
+  installed with pip. It is test-imported first, and the previous one is kept. It is not
+  covered by VidGrab's signature: you are trusting PyPI and the yt-dlp project.
+- A git checkout is never changed, use `git pull`.
+
+To publish a release: describe it in `CHANGELOG.md`, run `python release.py 1.7.0`,
+commit and push. That needs the private key in `~/.vidgrab/`.
+
+---
+
+## Security
+
+- Web pages cannot see into the button or its menu, or press it.
+- The part of the extension that runs inside pages can only look up and download videos.
+  Opening files, reading the log and installing updates is refused to it.
+- The helper accepts only `http` and `https` addresses, opens only media files, and
+  talks to nothing but this one extension.
 
 ---
 

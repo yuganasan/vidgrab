@@ -4,6 +4,12 @@ native/vidgrab-chrome.json
 native/vidgrab-host.bat
 native/vidgrab-host.sh
 
+# Written while running
+native/updates.json
+native/updating/
+native/addon/
+native/logs/
+
 # yt-dlp, downloaded by the helper
 native/ytdlp/
 

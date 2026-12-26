@@ -16,6 +16,8 @@ import os
 import shutil
 import sys
 
+import updates
+import vlog
 import ytdlp_update
 
 HOST_NAME = "vidgrab"
@@ -196,13 +198,14 @@ def install():
 
 def uninstall():
     removed = unregister()
-    for path in (MANIFEST_PATH, CHROME_MANIFEST_PATH, LAUNCHER):
+    for path in (MANIFEST_PATH, CHROME_MANIFEST_PATH, LAUNCHER, updates.STATE):
         if os.path.exists(path):
             os.remove(path)
             removed.append(path)
-    if os.path.isdir(ytdlp_update.ROOT):
-        shutil.rmtree(ytdlp_update.ROOT, ignore_errors=True)
-        removed.append(ytdlp_update.ROOT)
+    for folder in (ytdlp_update.ROOT, vlog.DIR):
+        if os.path.isdir(folder):
+            shutil.rmtree(folder, ignore_errors=True)
+            removed.append(folder)
     print("Removed: " + (", ".join(removed) if removed else "nothing (was not installed)"))
 
 

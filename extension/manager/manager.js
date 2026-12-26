@@ -158,6 +158,7 @@ function renderDetail() {
   if (!j) return;
   $("detail").className = `s-${j.status}`;
   setText($("d-title"), j.title || j.url);
+  $("d-report").hidden = j.status !== "error";
   setText($("d-status"), j.status === "error" && j.error ? j.error : statusWord(j));
   $("d-thumb").style.backgroundImage = /^https?:\/\//.test(j.thumbnail || "")
     ? `url(${JSON.stringify(j.thumbnail)})` : "";
@@ -219,6 +220,17 @@ const act = {
   }),
 };
 for (const name of Object.keys(act)) $(`a-${name}`).addEventListener("click", act[name]);
+
+$("d-report").addEventListener("click", withJob(async (j) => {
+  const code = (/\((VG-[0-9A-F]{6})\)/.exec(j.error || "") || [])[1];
+  const res = await send({ type: "vg:report", jobId: j.id, code });
+  if (!res.ok) { toast(res.error); return; }
+  await navigator.clipboard.writeText(res.text);
+  toast("Copied. Paste it into a message to whoever is helping you.");
+}));
+
+addEventListener("error", (e) => send({ type: "vg:logError", text: (e.error && e.error.stack) || e.message }));
+addEventListener("unhandledrejection", (e) => send({ type: "vg:logError", text: (e.reason && e.reason.stack) || String(e.reason) }));
 
 for (const b of $("filters").children) {
   b.addEventListener("click", () => { filter = b.dataset.f; renderList(); });

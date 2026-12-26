@@ -10,8 +10,11 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST_NAME = "vidgrab";
 const PROBE_TTL_MS = 5 * 60 * 1000;
 
+// Not told by "browser": Chrome has that name as well by now.
+const IN_CHROME = !!globalThis.ServiceWorkerGlobalScope;
+
 // Chrome cannot draw an SVG in a notification.
-const NOTIFY_ICON = globalThis.ServiceWorkerGlobalScope ? "icons/icon-128.png" : "icons/icon.svg";
+const NOTIFY_ICON = IN_CHROME ? "icons/icon-128.png" : "icons/icon.svg";
 
 const DEFAULT_SETTINGS = {
   overlayEnabled: true,
@@ -23,6 +26,7 @@ const DEFAULT_SETTINGS = {
   useBrowserSession: false,    // opt-in: hand the browser's cookies to the helper
   pillPos: null,               // {fx, fy} within the video, once dragged somewhere
   openManagerOnStart: false,
+  autoUpdate: false,           // false: ask before installing anything
   lastPickedDir: "",           // where the one-off folder dialog starts
 };
 
@@ -106,17 +110,104 @@ function restartIfIdle(exceptJobId) {
   return true;
 }
 
-async function updateYtdlp(onFailure, exceptJobId) {
-  const res = await rpc("update", { onFailure }, 420000);
-  if (res.updated) restartPending = true;
-  return { ...res, restarted: restartIfIdle(exceptJobId) };
+/* Updates. The helper looks for them once a day and after a failure; what it
+ * finds is only offered. Unless the setting says otherwise, nothing is installed
+ * before the user has pressed Update. */
+
+let updates = null;            // {ytdlp, app} from the helper, each with "to"
+let snoozed = null;            // updateKey() of what got "Not now"
+let reloadPending = false;     // Chrome: this extension's files were replaced
+
+const updateKey = () => (updates && (updates.app || updates.ytdlp)
+  ? [updates.app && updates.app.to, updates.ytdlp && updates.ytdlp.to].join("|") : null);
+
+const whoAmI = () => ({ browser: IN_CHROME ? "chrome" : "firefox", extension: api.runtime.getManifest().version });
+
+async function checkUpdates(how = {}) {
+  updates = (await rpc("updates", { ...how, ...whoAmI() }, 90000)).updates;
+  snoozed = (await api.storage.local.get("snoozed")).snoozed || null;
+  updateBadge();
+  return updates;
+}
+
+async function announceUpdates() {
+  await checkUpdates();
+  const key = updateKey();
+  if (!key) return;
+  // In Zen the add-on is always confirmed by hand, so there is no quiet way.
+  if ((await getSettings()).autoUpdate && !(updates.app && updates.app.how.includes("addon"))) {
+    await installUpdates();
+    return;
+  }
+  const { announced } = await api.storage.local.get("announced");
+  if (announced === key) return;
+  await api.storage.local.set({ announced: key });
+  api.notifications.create("vidgrab-update", {
+    type: "basic", iconUrl: api.runtime.getURL(NOTIFY_ICON), title: "VidGrab: update available",
+    message: "Click the VidGrab button in the toolbar to see what is new and install it.",
+  });
+}
+
+async function installUpdates() {
+  if (!updateKey()) return { ok: false, error: "There is nothing to install." };
+  const { app, ytdlp } = updates;
+  const res = await rpc("install", { ...whoAmI(), app: app && app.to, ytdlp: ytdlp && ytdlp.to }, 420000);
+  updates = null;
+  updateBadge();
+  if (res.restart) restartPending = true;
+  if (res.files && IN_CHROME) await noticeNewFiles(app.to);
+  // After the reply below has reached the popup.
+  setTimeout(() => { restartIfIdle(); reloadIfIdle(); }, 1500);
+  return { ok: true, addon: res.addon, busy: hostBusy(), to: app && app.to };
+}
+
+// Reloading cuts off downloads, so it waits for them. Chrome also starts the new
+// files by itself the next time it is opened.
+async function reloadIfIdle() {
+  if (!reloadPending || hostBusy()) return;
+  const { reloading } = await api.storage.local.get("reloading");
+  reloadPending = false;
+  await api.storage.local.set({ reloadedFor: reloading });
+  await jobsReady;
+  await saveJobsNow();
+  api.runtime.reload();
+}
+
+// Once per version: Chrome may be running a copy in some other folder, which no
+// number of reloads would change.
+async function noticeNewFiles(onDisk) {
+  if (!IN_CHROME || !onDisk || onDisk === api.runtime.getManifest().version) return;
+  if ((await api.storage.local.get("reloadedFor")).reloadedFor === onDisk) return;
+  await api.storage.local.set({ reloading: onDisk });
+  reloadPending = true;
 }
 
 // Sites break old yt-dlp versions all the time. After a failure, true means a
 // newer one was just loaded and the same request is worth repeating.
+let ytdlpIsOld = false;
 async function updatedAfterFailure(exceptJobId) {
-  try { return (await updateYtdlp(true, exceptJobId)).restarted; } catch { return false; }
+  try {
+    const { ytdlp } = await checkUpdates({ onFailure: true });
+    ytdlpIsOld = !!ytdlp;
+    if (!ytdlp || !(await getSettings()).autoUpdate) return false;
+    await rpc("install", { ...whoAmI(), ytdlp: ytdlp.to }, 420000);
+    ytdlpIsOld = false;
+    restartPending = true;
+    return restartIfIdle(exceptJobId);
+  } catch { return false; }
 }
+
+const withUpdateHint = (error) => (ytdlpIsOld && error && !/DRM/.test(error)
+  ? `${error} A newer yt-dlp is out, which often fixes this: open VidGrab in the toolbar, update, and try again.`
+  : error);
+
+/* Errors of the extension itself go to the helper's log, next to its own. */
+
+function logError(text, jobId) {
+  if (port) rpc("log", { text: String(text), error: true, jobId }, 10000).catch(() => {});
+}
+globalThis.addEventListener("error", (e) => logError((e.error && e.error.stack) || e.message));
+globalThis.addEventListener("unhandledrejection", (e) => logError((e.reason && e.reason.stack) || e.reason));
 
 function rpc(command, payload = {}, timeoutMs = 90000) {
   return new Promise((resolve, reject) => {
@@ -157,9 +248,8 @@ function onHostMessage(msg) {
     return;
   }
 
-  if (msg.event === "ytdlp-updated") {
-    restartPending = true;
-    restartIfIdle();
+  if (msg.event === "updates-checked") {
+    announceUpdates().catch(() => {});
     return;
   }
 
@@ -206,6 +296,7 @@ function onHostMessage(msg) {
     }
     broadcastJob(job);
     restartIfIdle();
+    reloadIfIdle();
   }
 }
 
@@ -223,9 +314,10 @@ async function retryAfterUpdate(job, error) {
   }
   job.status = "error";
   job.stage = "error";
-  job.error = error || null;
+  job.error = withUpdateHint(error) || null;
   broadcastJob(job);
   restartIfIdle();
+  reloadIfIdle();
 }
 
 /* ------------------------------------------------------------------ *
@@ -264,7 +356,7 @@ const pageSince = new Map();   // tabId -> when a page without reloads last move
 
 /* Chrome stops an idle background script after 30 seconds and starts it again
  * for the next event, so there the lists above live in session storage too. */
-const sessionStore = globalThis.ServiceWorkerGlobalScope ? api.storage.session : null;
+const sessionStore = IN_CHROME ? api.storage.session : null;
 let restored = !sessionStore;
 const sniffReady = !sessionStore ? Promise.resolve() : sessionStore.get("sniffer").then(({ sniffer }) => {
   if (!sniffer) return;
@@ -559,11 +651,14 @@ const lastSaved = new Map();   // jobId -> status, so progress alone never write
 
 function saveJobs() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    const keep = [...jobs.values()].filter((j) => !j.incognito)
-      .sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_HISTORY);
-    api.storage.local.set({ jobs: keep }).catch(() => {});
-  }, 300);
+  saveTimer = setTimeout(saveJobsNow, 300);
+}
+
+function saveJobsNow() {
+  clearTimeout(saveTimer);
+  const keep = [...jobs.values()].filter((j) => !j.incognito)
+    .sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_HISTORY);
+  return api.storage.local.set({ jobs: keep }).catch(() => {});
 }
 
 const jobsReady = api.storage.local.get("jobs").then(({ jobs: stored }) => {
@@ -582,7 +677,8 @@ const jobsReady = api.storage.local.get("jobs").then(({ jobs: stored }) => {
 
 function updateBadge() {
   const n = [...jobs.values()].filter(isActive).length;
-  api.browserAction.setBadgeText({ text: n ? String(n) : "" });
+  const offer = updateKey() && updateKey() !== snoozed;
+  api.browserAction.setBadgeText({ text: n ? String(n) : offer ? "↑" : "" });
   api.browserAction.setBadgeBackgroundColor({ color: "#5b8cff" });
 }
 
@@ -629,8 +725,11 @@ async function cmdStatus(force) {
       ffmpeg: !!res.ffmpeg,
       python: res.python || null,
       defaultDir: res.defaultDir || null,
-      ytdlpCheck: res.ytdlpCheck || null,
+      extension: res.extension || null,
+      extensionDir: res.extensionDir || null,
     };
+    await noticeNewFiles(res.extension);
+    reloadIfIdle();
     return { ok: true, connected: true, caps: hostState.caps };
   } catch (e) {
     return { ok: false, connected: false, error: String(e.message || e) };
@@ -667,12 +766,12 @@ async function cmdProbe({ url, force, referer }, { page, pageTitle, streams, inc
   if (hit && !force && Date.now() - hit.at < PROBE_TTL_MS) {
     return { ok: true, info: hit.data, cached: true };
   }
-  const ask = async () => rpc("probe", { url, page, pageTitle, streams, ...(await sessionOpts(referer, [url, page], incognito)) }, 180000);
+  const ask = async () => rpc("probe", { private: !!incognito, url, page, pageTitle, streams, ...(await sessionOpts(referer, [url, page], incognito)) }, 180000);
   let res;
   try {
     res = await ask();
   } catch (e) {
-    if (!e.crashed && !(await updatedAfterFailure())) throw e;
+    if (!e.crashed && !(await updatedAfterFailure())) throw new Error(withUpdateHint(e.message));
     res = await ask();
   }
   // A guess depends on what the page happened to have loaded by now.
@@ -701,7 +800,7 @@ async function startJob(job) {
   const { id: jobId, url, mode, quality } = job;
   try {
     await rpc("download", {
-      jobId, url, mode, quality,
+      jobId, url, mode, quality, private: job.incognito,
       outdir: job.outdir,
       titleHint: job.titleHint || null,
       page: job.page, pageTitle: job.pageTitle, streams: job.streams, stream: job.stream,
@@ -804,9 +903,25 @@ async function pickFolder() {
  * Message router
  * ------------------------------------------------------------------ */
 
-api.runtime.onMessage.addListener((msg, sender) => {
-  if (!msg || typeof msg.type !== "string") return;
+const FROM_PAGES = new Set(["vg:status", "vg:probe", "vg:download", "vg:sniffed", "vg:cancel",
+  "vg:openManager", "vg:pickFolder", "vg:settings.get", "vg:settings.set"]);
 
+api.runtime.onMessage.addListener((msg, sender) => {
+  if (!msg || typeof msg.type !== "string" || sender.id !== api.runtime.id) return;
+
+  // The overlay runs inside web pages, so it may ask for no more than it needs:
+  // a page that manages to take it over gets nothing to open, run or read.
+  if (!(sender.url || "").startsWith(api.runtime.getURL(""))) {
+    if (!FROM_PAGES.has(msg.type)) return;
+    if (msg.type === "vg:settings.set") msg = { type: msg.type, patch: { pillPos: (msg.patch || {}).pillPos ?? null } };
+    if (msg.outdir) {
+      return getSettings().then((s) => route(msg.outdir === s.lastPickedDir ? msg : { ...msg, outdir: null }, sender));
+    }
+  }
+  return route(msg, sender);
+});
+
+function route(msg, sender) {
   switch (msg.type) {
     case "vg:status":
       return cmdStatus(msg.force);
@@ -867,9 +982,29 @@ api.runtime.onMessage.addListener((msg, sender) => {
         .then(() => ({ ok: true }))
         .catch((e) => ({ ok: false, error: String(e.message || e) }));
 
-    case "vg:update":
-      return updateYtdlp(false)
+    case "vg:updates":
+      return checkUpdates({ force: !!msg.force }).then((found) => ({ ok: true, updates: found, snoozed: updateKey() === snoozed }))
         .catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:snooze":
+      snoozed = updateKey();
+      updateBadge();
+      return api.storage.local.set({ snoozed }).then(() => ({ ok: true }));
+
+    case "vg:install":
+      return installUpdates().catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:report":
+      return rpc("report", { jobId: msg.jobId, code: msg.code, userAgent: navigator.userAgent, ...whoAmI() }, 15000)
+        .catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:openLog":
+      return rpc("openLog", {}, 10000).then(() => ({ ok: true }))
+        .catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:logError":
+      logError(msg.text);
+      return;
 
     case "vg:reveal":
       return rpc("reveal", { path: msg.path }, 10000)
@@ -885,6 +1020,6 @@ api.runtime.onMessage.addListener((msg, sender) => {
     default:
       return;
   }
-});
+}
 
 api.runtime.onInstalled.addListener(() => { cmdStatus(true); });
