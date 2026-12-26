@@ -26,6 +26,8 @@ const DEFAULT_SETTINGS = {
   useBrowserSession: false,    // opt-in: hand the browser's cookies to the helper
   pillPos: null,               // {fx, fy} within the video, once dragged somewhere
   openManagerOnStart: false,
+  subtitles: null,             // "tr", "auto:tr" (automatic ones will do) or null: none
+  subtitleFiles: false,        // also save them as .srt next to the video
   autoUpdate: false,           // false: ask before installing anything
   lastPickedDir: "",           // where the one-off folder dialog starts
 };
@@ -70,7 +72,7 @@ function connectHost() {
     }
     pending.clear();
     for (const job of jobs.values()) {
-      if (!isActive(job)) continue;
+      if (!isActive(job) || job.waiting) continue;
       if (crashed && !job.revived && !job.stopping) {   // once, from the partial files
         job.revived = true;
         startJob(job);
@@ -277,6 +279,7 @@ function onHostMessage(msg) {
       job.percent = 100;
       job.file = msg.file || null;
       job.stage = "done";
+      job.note = msg.note || null;
       job.total = msg.total ?? job.total;
       job.done = job.total;
       job.finishedAt = Date.now();
@@ -636,6 +639,7 @@ function jobView(job) {
     title: job.title, status: job.status, percent: job.percent,
     speed: job.speed, bps: job.bps, eta: job.eta, stage: job.stage,
     done: job.done, total: job.total, height: job.height,
+    waiting: !!job.waiting, note: job.note, list: job.list,
     thumbnail: job.thumbnail, referer: job.referer, outdir: job.outdir,
     file: job.file, error: job.error, source: job.source,
     startedAt: job.startedAt, finishedAt: job.finishedAt,
@@ -645,7 +649,7 @@ function jobView(job) {
 /* The list outlives the browser session, so finished downloads can be found
  * again and interrupted ones resumed. Private-window downloads are not kept. */
 
-const MAX_HISTORY = 200;
+const MAX_HISTORY = 500;
 let saveTimer = null;
 const lastSaved = new Map();   // jobId -> status, so progress alone never writes
 
@@ -656,9 +660,13 @@ function saveJobs() {
 
 function saveJobsNow() {
   clearTimeout(saveTimer);
-  const keep = [...jobs.values()].filter((j) => !j.incognito)
-    .sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_HISTORY);
-  return api.storage.local.set({ jobs: keep }).catch(() => {});
+  return api.storage.local.set({ jobs: recentJobs().filter((j) => !j.incognito) }).catch(() => {});
+}
+
+// Newest first. Unfinished ones are never dropped, however long the list.
+function recentJobs() {
+  return [...jobs.values()].sort((a, b) => b.startedAt - a.startedAt)
+    .filter((j, i) => i < MAX_HISTORY || isActive(j) || j.status === "paused");
 }
 
 const jobsReady = api.storage.local.get("jobs").then(({ jobs: stored }) => {
@@ -668,6 +676,7 @@ const jobsReady = api.storage.local.get("jobs").then(({ jobs: stored }) => {
       job.status = "paused";
       job.stage = "paused";
       job.stopping = null;
+      job.waiting = false;
     }
     job.speed = job.bps = job.eta = null;
     jobs.set(job.id, job);
@@ -688,6 +697,7 @@ function broadcastJob(job) {
     lastSaved.set(job.id, job.status);
     saveJobs();
     updateBadge();
+    if (job.list && !isActive(job)) listMoved(job);
   }
   const message = { type: "vg:job", job: jobView(job) };
   api.runtime.sendMessage(message).catch(() => {});   // popup and downloads window, if open
@@ -698,7 +708,7 @@ function broadcastJob(job) {
 
 async function notifyDone(job) {
   const s = await getSettings();
-  if (!s.notifyOnFinish) return;
+  if (!s.notifyOnFinish || job.list) return;   // a list is reported once, at its end
   try {
     await api.notifications.create(`vg-${job.id}`, {
       type: "basic",
@@ -779,7 +789,7 @@ async function cmdProbe({ url, force, referer }, { page, pageTitle, streams, inc
   return { ok: true, info: res.info };
 }
 
-async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outdir, incognito, page, pageTitle, streams, stream }) {
+async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outdir, incognito, page, pageTitle, streams, stream, subs }) {
   const s = await getSettings();
   const jobId = `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const job = {
@@ -788,6 +798,7 @@ async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outd
     stage: "starting", file: null, error: null, startedAt: Date.now(),
     // Fixed now, so a resumed download goes back to the same folder.
     outdir: outdir || s.downloadDir || null,
+    subs: mode === "mp3" ? null : validSubs(subs === undefined ? s.subtitles : subs), srt: s.subtitleFiles === true,
     referer, titleHint, page, pageTitle, streams, stream, retried: false, stopping: null, temps: [], incognito: !!incognito,
   };
   jobs.set(jobId, job);
@@ -802,7 +813,11 @@ async function startJob(job) {
     await rpc("download", {
       jobId, url, mode, quality, private: job.incognito,
       outdir: job.outdir,
-      titleHint: job.titleHint || null,
+      titleHint: job.titleHint || null, subs: job.subs || null, srt: !!job.srt,
+      ...(job.list && {
+        folder: job.list.folder, number: job.list.number, item: job.item, known: job.known,
+        wait: job.list.pause ? 2 + Math.random() * 4 : 0,
+      }),
       page: job.page, pageTitle: job.pageTitle, streams: job.streams, stream: job.stream,
       ...(await sessionOpts(job.referer, [url, job.page], job.incognito)),
     }, 30000);
@@ -810,6 +825,8 @@ async function startJob(job) {
     job.status = "error";
     job.stage = "error";
     job.error = String(e.message || e);
+    // The helper is not there: the others would only fail one after the other.
+    if (job.list) holdList(job.list.id);
     broadcastJob(job);
     return { ok: false, jobId, error: job.error };
   }
@@ -819,6 +836,7 @@ async function startJob(job) {
 function settleStopped(job) {
   job.status = job.stage = job.stopping === "pause" ? "paused" : "canceled";
   job.stopping = null;
+  job.waiting = false;
   job.error = null;
   if (job.status === "canceled") discardTemps(job);
   broadcastJob(job);
@@ -843,6 +861,7 @@ async function cmdStop(jobId, how) {
     return { ok: true };
   }
   job.stopping = how;
+  if (job.waiting) { settleStopped(job); return { ok: true }; }
   job.stage = how === "pause" ? "pausing" : "canceling";
   broadcastJob(job);
   let running = false;
@@ -858,9 +877,145 @@ async function cmdStop(jobId, how) {
 async function cmdResume(jobId) {
   const job = jobs.get(jobId);
   if (!job || isActive(job) || job.status === "done") return { ok: false };
-  Object.assign(job, { status: "queued", stage: "starting", error: null, retried: false, revived: false });
+  Object.assign(job, { status: "queued", stage: "starting", error: null, note: null, retried: false, revived: false });
+  if (job.list) {
+    job.waiting = true;
+    job.stage = "waiting";
+    broadcastJob(job);
+    pumpLists();
+    return { ok: true, jobId };
+  }
   broadcastJob(job);
   return startJob(job);
+}
+
+/* ------------------------------------------------------------------ *
+ * Lists
+ *
+ * Every video picked from a playlist is a job of its own, so each can fail,
+ * pause and resume alone. Only a couple run at a time; the others wait here.
+ * ------------------------------------------------------------------ */
+
+const LIST_PARALLEL = 2;
+const listPages = new Map();   // id in the window's address -> what it is to show
+
+const validSubs = (value) => (/^(auto:)?[\w-]{1,30}$/.test(value || "") ? value : null);
+const inList = (id) => [...jobs.values()].filter((j) => j.list && j.list.id === id);
+
+function pumpLists() {
+  const mine = [...jobs.values()].filter((j) => j.list && isActive(j));
+  let free = LIST_PARALLEL - mine.filter((j) => !j.waiting).length;
+  const next = mine.filter((j) => j.waiting).sort((a, b) => a.list.at - b.list.at || a.list.index - b.list.index);
+  for (const job of next) {
+    if (free-- <= 0) break;
+    job.waiting = false;
+    job.stage = "starting";
+    broadcastJob(job);
+    startJob(job);
+  }
+}
+
+// One of its videos is finished with, one way or another.
+function listMoved(job) {
+  const refused = /rate.?limit|not a bot|HTTP Error 429|too many requests/i;
+  if (job.status === "error" && refused.test(job.error || "")) {
+    const held = holdList(job.list.id);
+    if (held) job.note = `The site is limiting downloads for now, so the other ${held} are paused. Resume the list later.`;
+  }
+  pumpLists();
+  const all = inList(job.list.id);
+  if (job.status !== "done" && job.status !== "error") return;
+  if (all.some((j) => isActive(j) || j.status === "paused")) return;
+  notifyList(all).catch(() => {});
+}
+
+async function notifyList(all) {
+  if (!(await getSettings()).notifyOnFinish) return;
+  const count = (status) => all.filter((j) => j.status === status).length;
+  await api.notifications.create(`vg-${all[0].list.id}`, {
+    type: "basic",
+    iconUrl: api.runtime.getURL(NOTIFY_ICON),
+    title: "VidGrab - list finished",
+    message: `${all[0].list.title}\n${count("done")} saved${count("error") ? `, ${count("error")} failed` : ""}`,
+  });
+}
+
+// Pauses what has not started yet. Returns how many that were.
+function holdList(id, status = "paused") {
+  const held = inList(id).filter((j) => j.waiting);
+  for (const j of held) {
+    Object.assign(j, { waiting: false, status, stage: status });
+    lastSaved.set(j.id, status);
+  }
+  if (held.length) jobsChanged();
+  return held.length;
+}
+
+// Many at once: whoever shows the list asks for all of it again.
+function jobsChanged() {
+  saveJobs();
+  updateBadge();
+  api.runtime.sendMessage({ type: "vg:jobsChanged" }).catch(() => {});
+}
+
+async function cmdListAction(id, how) {
+  if (how === "resume") {
+    for (const j of inList(id)) {
+      if (j.status !== "paused" && j.status !== "error") continue;
+      Object.assign(j, { status: "queued", stage: "waiting", waiting: true, error: null, note: null, retried: false, revived: false });
+      lastSaved.set(j.id, "queued");
+    }
+    jobsChanged();
+    pumpLists();
+    return { ok: true };
+  }
+  holdList(id, how === "pause" ? "paused" : "canceled");
+  const rest = inList(id).filter((j) => isActive(j) || (how === "cancel" && j.status === "paused"));
+  await Promise.all(rest.map((j) => cmdStop(j.id, how)));
+  return { ok: true };
+}
+
+async function openList(url, incognito) {
+  if (!/^https?:\/\//.test(url || "")) return { ok: false };
+  const id = `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  listPages.set(id, { url, incognito: !!incognito });
+  const page = api.runtime.getURL(`list/list.html#${id}`);
+  try { await api.windows.create({ url: page, type: "popup", width: 760, height: 720 }); }
+  catch { await api.tabs.create({ url: page }); }
+  return { ok: true };
+}
+
+async function cmdList(id) {
+  const page = listPages.get(id);
+  if (!page) return { ok: false, error: "Open this window again from the video or the VidGrab button." };
+  const res = await rpc("list", {
+    url: page.url, private: page.incognito, ...(await sessionOpts(null, [page.url], page.incognito)),
+  }, 180000);
+  return { ok: true, ...page, title: res.title, entries: res.entries, more: res.more };
+}
+
+async function cmdDownloadList({ title, entries, total, mode, quality, subs, outdir, incognito }) {
+  const s = await getSettings();
+  const at = Date.now();
+  const id = `l${at.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const digits = Math.max(2, String(total).length);
+  entries.forEach((e, i) => {
+    const jobId = `${id}-${i}`;
+    jobs.set(jobId, {
+      id: jobId, url: e.url, item: e.item || null, known: e.id || null, mode, quality, tabId: null,
+      title: e.title, thumbnail: e.thumbnail || null, status: "queued", stage: "waiting", waiting: true,
+      percent: 0, speed: null, eta: null, file: null, error: null,
+      startedAt: at - i,   // newest first, so the first of the list ends up on top
+      outdir: outdir || s.downloadDir || null, subs: mode === "mp3" ? null : validSubs(subs), srt: s.subtitleFiles === true,
+      list: { id, title, at, folder: title, index: e.index, number: String(e.index).padStart(digits, "0"), size: entries.length, pause: i >= LIST_PARALLEL },
+      retried: false, stopping: null, temps: [], incognito: !!incognito,
+    });
+    lastSaved.set(jobId, "queued");
+  });
+  jobsChanged();
+  pumpLists();
+  openManager();
+  return { ok: true };
 }
 
 // Drops entries from the list. Finished files stay on disk.
@@ -875,6 +1030,7 @@ async function cmdRemove(ids) {
   }
   saveJobs();
   updateBadge();
+  pumpLists();
   api.runtime.sendMessage({ type: "vg:jobsRemoved", ids }).catch(() => {});
   return { ok: true };
 }
@@ -904,7 +1060,7 @@ async function pickFolder() {
  * ------------------------------------------------------------------ */
 
 const FROM_PAGES = new Set(["vg:status", "vg:probe", "vg:download", "vg:sniffed", "vg:cancel",
-  "vg:openManager", "vg:pickFolder", "vg:settings.get", "vg:settings.set"]);
+  "vg:openManager", "vg:openList", "vg:pickFolder", "vg:settings.get", "vg:settings.set"]);
 
 api.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg.type !== "string" || sender.id !== api.runtime.id) return;
@@ -934,7 +1090,25 @@ function route(msg, sender) {
       return videoContext(msg, sender).then((ctx) => cmdProbe(msg, ctx))
         .catch((e) => ({ ok: false, error: String(e.message || e) }));
 
+    case "vg:openList":
+      return openList(msg.url, sender.tab && !msg.fromPopup ? sender.tab.incognito : msg.incognito);
+
+    case "vg:isList":
+      return rpc("isList", { url: msg.url }, 30000).then((r) => ({ ok: true, list: r.list }))
+        .catch(() => ({ ok: false }));
+
+    case "vg:list":
+      return cmdList(msg.id).catch((e) => ({ ok: false, error: String(e.message || e) }));
+
+    case "vg:downloadList":
+      return jobsReady.then(() => cmdDownloadList(msg));
+
+    case "vg:listAction":
+      return jobsReady.then(() => cmdListAction(msg.id, msg.how));
+
     case "vg:download":
+      // What was picked in a menu is also what one click gives from then on.
+      if (msg.subs !== undefined) setSettings({ subtitles: validSubs(msg.subs) });
       return videoContext(msg, sender).then((ctx) => cmdDownload({
         url: msg.url,
         mode: msg.mode === "mp3" ? "mp3" : "mp4",
@@ -944,7 +1118,7 @@ function route(msg, sender) {
         titleHint: ctx.picked ? ctx.pageTitle : null,
         stream: ctx.picked ? ctx.picked.kind : null,
         page: ctx.page, pageTitle: ctx.pageTitle, streams: ctx.streams,
-        outdir: msg.outdir,
+        outdir: msg.outdir, subs: msg.subs,
         incognito: sender.tab ? sender.tab.incognito : msg.incognito,
         tabId: ctx.tabId,
       }));
@@ -967,8 +1141,7 @@ function route(msg, sender) {
     case "vg:jobs":
       return jobsReady.then(() => ({
         ok: true,
-        jobs: [...jobs.values()].sort((a, b) => b.startedAt - a.startedAt)
-          .slice(0, MAX_HISTORY).map(jobView),
+        jobs: recentJobs().map(jobView),
       }));
 
     case "vg:openManager":

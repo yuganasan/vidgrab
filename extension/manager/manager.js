@@ -53,11 +53,12 @@ function statusWord(j) {
   if (j.status === "done") return "Finished";
   if (j.status === "paused") return "Paused";
   if (j.status === "canceled") return "Canceled";
+  if (j.waiting) return "Waiting";
   if (j.status === "error") return "Failed";
   return {
     starting: "Reading the page", video: "Downloading video", audio: "Downloading audio",
     single: "Downloading", merging: "Joining video and audio", converting: "Converting to MP3",
-    updating: "Updating yt-dlp", pausing: "Pausing", canceling: "Canceling",
+    subtitles: "Adding subtitles", updating: "Updating yt-dlp", pausing: "Pausing", canceling: "Canceling",
   }[j.stage] || "Downloading";
 }
 
@@ -97,7 +98,7 @@ function paintRow(j) {
   q(".n").title = j.title || j.url;
   setText(q(".z"), fmtBytes(j.total));
   setText(q(".word"), statusWord(j));
-  setText(q(".pc"), isActive(j) || j.status === "paused" ? `${Math.round(j.percent || 0)}%` : "");
+  setText(q(".pc"), j.waiting ? "" : isActive(j) || j.status === "paused" ? `${Math.round(j.percent || 0)}%` : "");
   q(".bar i").style.width = `${Math.min(100, j.percent || 0)}%`;
   setText(q(".v"), j.bps ? `${fmtBytes(j.bps)}/s` : "");
   setText(q(".e"), fmtTime(j.eta));
@@ -123,7 +124,7 @@ function renderCounts() {
     b.setAttribute("aria-pressed", String(f === filter));
     setText(b.querySelector("b"), String(f === "all" ? all.length : all.filter((j) => groupOf(j) === f).length));
   }
-  const active = all.filter(isActive);
+  const active = all.filter((j) => isActive(j) && !j.waiting);
   const bps = active.reduce((sum, j) => sum + (j.bps || 0), 0);
   document.title = active.length
     ? `${active.length} downloading${bps ? `, ${fmtBytes(bps)}/s` : ""} - VidGrab`
@@ -144,7 +145,7 @@ function renderDetail() {
   const j = jobs.get(selected);
   const can = {
     resume: j && !isActive(j) && j.status !== "done",
-    pause: j && isActive(j) && !["pausing", "canceling", "merging", "converting"].includes(j.stage),
+    pause: j && isActive(j) && !["pausing", "canceling", "merging", "converting", "subtitles"].includes(j.stage),
     cancel: j && (isActive(j) || j.status === "paused") && j.stage !== "canceling",
     open: j && j.status === "done" && j.file,
     folder: j && j.status === "done" && j.file,
@@ -160,6 +161,9 @@ function renderDetail() {
   setText($("d-title"), j.title || j.url);
   $("d-report").hidden = j.status !== "error";
   setText($("d-status"), j.status === "error" && j.error ? j.error : statusWord(j));
+  $("d-note").hidden = !j.note;
+  setText($("d-note"), j.note || "");
+  renderListLine(j);
   $("d-thumb").style.backgroundImage = /^https?:\/\//.test(j.thumbnail || "")
     ? `url(${JSON.stringify(j.thumbnail)})` : "";
   $("d-bar").style.width = `${Math.min(100, j.percent || 0)}%`;
@@ -175,6 +179,19 @@ function renderDetail() {
   setText($("d-url"), link);
   if (/^https?:/.test(link)) $("d-url").href = link; else $("d-url").removeAttribute("href");
   renderGraph(j);
+}
+
+function renderListLine(j) {
+  $("d-list").hidden = !j.list;
+  if (!j.list) return;
+  const all = [...jobs.values()].filter((x) => x.list && x.list.id === j.list.id);
+  const n = (f) => all.filter(f).length;
+  const failed = n((x) => x.status === "error"), paused = n((x) => x.status === "paused");
+  setText($("d-list-text"), `From "${j.list.title}": ${n((x) => x.status === "done")} of ${j.list.size} saved` +
+    (failed ? `, ${failed} failed` : "") + (paused ? `, ${paused} paused` : ""));
+  $("d-list-text").title = j.list.title;
+  const can = { pause: n(isActive), resume: failed + paused, cancel: n(isActive) + paused };
+  for (const b of $("d-list").querySelectorAll("button")) b.hidden = !can[b.dataset.how];
 }
 
 function renderGraph(j) {
@@ -220,6 +237,10 @@ const act = {
   }),
 };
 for (const name of Object.keys(act)) $(`a-${name}`).addEventListener("click", act[name]);
+
+for (const b of $("d-list").querySelectorAll("button")) {
+  b.addEventListener("click", withJob((j) => j.list && run({ type: "vg:listAction", id: j.list.id, how: b.dataset.how })));
+}
 
 $("d-report").addEventListener("click", withJob(async (j) => {
   const code = (/\((VG-[0-9A-F]{6})\)/.exec(j.error || "") || [])[1];
@@ -269,6 +290,8 @@ api.runtime.onMessage.addListener((msg) => {
     msg.ids.forEach(drop);
     if (selected === null && jobs.size) selected = (shown()[0] || {}).id ?? null;
     renderList();
+  } else if (msg.type === "vg:jobsChanged") {
+    load();
   } else if (msg.type === "vg:job") {
     const j = msg.job;
     const before = jobs.get(j.id);
@@ -284,12 +307,19 @@ api.runtime.onMessage.addListener((msg) => {
     if (!before || groupOf(before) !== groupOf(j)) { renderList(); return; }
     if (rows.has(j.id)) paintRow(j);
     renderCounts();
-    if (j.id === selected) renderDetail();
+    if (j.id === selected || (j.list && before.status !== j.status)) renderDetail();
   }
 });
 
-send({ type: "vg:jobs" }).then((res) => {
-  for (const j of (res && res.jobs) || []) if (!jobs.has(j.id)) jobs.set(j.id, j);
-  if (selected === null) selected = (ordered()[0] || {}).id ?? null;
-  renderList();
-});
+function load() {
+  return send({ type: "vg:jobs" }).then((res) => {
+    let fresh = null;
+    for (const j of (res && res.jobs) || []) {
+      if (!jobs.has(j.id)) fresh = fresh || j.id;
+      jobs.set(j.id, j);
+    }
+    if (fresh || selected === null) selected = fresh || ((ordered()[0] || {}).id ?? null);
+    renderList();
+  });
+}
+load();

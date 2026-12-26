@@ -233,6 +233,26 @@ default MP3 bitrate, download folder, and finish notifications. Files go to
 
 ---
 
+### Subtitles
+
+Where the site has them, the menu and the popup offer subtitles. They are put into
+the MP4 (as `mov_text`, which every common player reads), and next to it as an `.srt`
+file if you turn that on in the settings. The last choice is remembered for one-click
+downloads. "Automatic" ones come from the site's speech recognition and contain
+mistakes. YouTube's machine translations are not offered, because YouTube refuses
+them. A site that refuses its subtitles costs you the subtitles, not the video; the
+downloads window says so.
+
+### Playlists, channels and posts with several videos
+
+"Choose from the whole list…" appears in the menu and the popup when the page is a
+list. Tick what you want (Shift+click for a range), choose one quality for all, and
+they are saved in a folder named after the list as `01 - …`, `02 - …`. Two run at a
+time with short pauses. One that fails does not stop the others, and what is already
+in the folder is skipped. If the site starts refusing requests, the rest is paused;
+the downloads window has "Pause list", "Resume list" and "Cancel list". At most 1000
+videos are listed. YouTube mixes have no fixed content and cannot be listed.
+
 ## How it decides what to download
 
 1. The address of the video under the pointer, or of the frame it sits in, then

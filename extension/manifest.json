@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "VidGrab",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Download video from almost any site as MP4 or MP3, in the quality you pick.",
 
   "browser_specific_settings": {

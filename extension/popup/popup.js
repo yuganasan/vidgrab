@@ -17,6 +17,7 @@ const els = {
   posField: $("pos-field"), posReset: $("pos-reset"), openManager: $("open-manager"),
   update: $("update"), updateMsg: $("update-msg"), sAuto: $("s-auto"),
   offer: $("offer"), offerList: $("offer-list"), offerNote: $("offer-note"),
+  subsField: $("subs-field"), subs: $("subs"), goList: $("go-list"), sSubs: $("s-subs"), sSrt: $("s-srt"),
   offerYes: $("offer-yes"), offerNo: $("offer-no"),
 };
 
@@ -84,6 +85,7 @@ async function loadTarget() {
   target = { tabId: tab.id, referer: tab.url, ...(page && page.target) };
   targetUrl = target.url || tab.url || null;
 
+  offerList(tab);
   if (!targetUrl || !/^https?:/.test(targetUrl)) { fail("Nothing to download on this page."); return; }
 
   els.title.textContent = "Reading available formats…";
@@ -109,8 +111,25 @@ async function loadTarget() {
     els.thumb.style.backgroundImage = `url(${JSON.stringify(info.thumbnail)})`;
   }
 
+  fillSubs(els.subs, info.subtitles || [], settings.subtitles);
+  if (info.list) showListButton(info.list, tab);
   renderList();
   els.go.disabled = false;
+}
+
+// Known from the address alone, so it also works where no video is found.
+async function offerList(tab) {
+  if (!/^https?:/.test(tab.url || "")) return;
+  const res = await send({ type: "vg:isList", url: tab.url });
+  if (res && res.list) showListButton(tab.url, tab);
+}
+
+function showListButton(url, tab) {
+  els.goList.hidden = false;
+  els.goList.onclick = async () => {
+    await send({ type: "vg:openList", url, incognito: tab.incognito, fromPopup: true });
+    window.close();
+  };
 }
 
 function showSniffed(media, error) {
@@ -156,6 +175,7 @@ function option({ value, name, meta }) {
 
 function renderList() {
   els.list.replaceChildren();
+  els.subsField.hidden = mode !== "mp4" || !info || !(info.subtitles || []).length;
 
   if (sniffedMedia) {
     if (mode === "mp4") {
@@ -246,6 +266,7 @@ els.go.addEventListener("click", async () => {
     ...target,
     type: "vg:download",
     url, mode, quality,
+    ...(!els.subsField.hidden && { subs: els.subs.value || null }),
     incognito: tab ? tab.incognito : false,
   });
   els.go.disabled = false;
@@ -307,12 +328,16 @@ async function renderJobs() {
   const frag = document.createDocumentFragment();
   // Everything running plus the latest few; the downloads window has the rest.
   const recent = res.jobs.filter((j) => !isActive(j)).slice(0, 3);
-  for (const j of res.jobs) if (isActive(j) || recent.includes(j)) frag.appendChild(jobCard(j));
+  for (const j of res.jobs) if ((isActive(j) && !j.waiting) || recent.includes(j)) frag.appendChild(jobCard(j));
+  const waiting = res.jobs.filter((j) => j.waiting).length;
+  if (waiting) {
+    frag.appendChild(Object.assign(document.createElement("p"), { className: "hint", textContent: `${waiting} more waiting` }));
+  }
   els.jobs.replaceChildren(frag);
 }
 
 api.runtime.onMessage.addListener((msg) => {
-  if (msg && (msg.type === "vg:job" || msg.type === "vg:jobsRemoved")) renderJobs();
+  if (msg && (msg.type === "vg:job" || msg.type === "vg:jobsRemoved" || msg.type === "vg:jobsChanged")) renderJobs();
 });
 
 /* ------------------------------------------------------------------ *
@@ -331,6 +356,8 @@ function fillSettingsForm() {
   els.posField.hidden = !settings.pillPos;
   els.sNotify.checked = settings.notifyOnFinish !== false;
   els.sSession.checked = settings.useBrowserSession === true;
+  fillSubs(els.sSubs, preferredSubs(settings.subtitles), settings.subtitles);
+  els.sSrt.checked = settings.subtitleFiles === true;
   els.sAuto.checked = settings.autoUpdate === true;
 }
 
@@ -447,6 +474,8 @@ els.sQuality.addEventListener("change", () => {
 });
 els.sBitrate.addEventListener("change", () => patch({ defaultAudioBitrate: Number(els.sBitrate.value) }));
 els.sDir.addEventListener("change", () => patch({ downloadDir: els.sDir.value.trim() }));
+els.sSubs.addEventListener("change", () => patch({ subtitles: els.sSubs.value || null }));
+els.sSrt.addEventListener("change", () => patch({ subtitleFiles: els.sSrt.checked }));
 els.sManager.addEventListener("change", () => patch({ openManagerOnStart: els.sManager.checked }));
 els.posReset.addEventListener("click", async () => {
   await patch({ pillPos: null });

@@ -6,8 +6,13 @@ prefix + UTF-8 JSON) over stdin/stdout and drives yt-dlp + ffmpeg.
 
 Commands (request has an "rpc" id, reply echoes it):
     hello                             -> capability report
-    probe    {url, page, streams}     -> title / duration / available heights
+    probe    {url, page, streams}     -> title / duration / available heights / subtitles
+    list     {url}                    -> the videos of a playlist, channel or post
+    isList   {url}                    -> is that worth offering for this address
     download {jobId,url,mode,quality,outdir, page, streams}
+                                      subs, srt: which subtitles, and whether to keep a
+                                      copy as a file; folder, number, item, known: for
+                                      a video that was picked from a list
                                       page: the tab's address when url is a frame
                                       inside it; streams: what the page was seen
                                       loading, tried when the addresses fail
@@ -38,6 +43,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -46,7 +52,7 @@ import updates
 import vlog
 import ytdlp_update
 
-HOST_VERSION = "1.6.0"
+HOST_VERSION = "1.7.0"
 
 # ---------------------------------------------------------------------------
 # Wire
@@ -301,8 +307,15 @@ def sanitize_title(text):
     text = re.sub(r"[\x00-\x1f]", "", str(text))
     text = re.sub(r'[<>:"/\\|?*]', "-", text)          # illegal on Windows
     text = re.sub(r"\s+", " ", text).strip(" .-")
-    text = text.replace("%", "%%")                      # literal in an outtmpl
-    return text[:120] or None
+    return text[:120].replace("%", "%%") or None        # literal in an outtmpl
+
+
+def folder_name(title):
+    """A list's title as the name of one folder, never a path out of its parent."""
+    name = (sanitize_title(title) or "").replace("%%", "%")[:80].strip(" .-")
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", name):
+        name = f"_{name}"
+    return name
 
 
 def short_id(video_id):
@@ -357,11 +370,13 @@ def add_cookies(ydl, cookies):
             c["secure"], c["expires"], c["expires"] is None, None, None, {}))
 
 
-def common_opts(outdir, title_hint=None):
+def common_opts(outdir, title_hint=None, number=None):
     # A sniffed stream carries no real metadata - yt-dlp names it after the
     # manifest ("pl.m3u8" -> "pl [pl].mp4"). The page title is far better.
     name = sanitize_title(title_hint)
     template = f"{name} [%(id)s].%(ext)s" if name else "%(title).120s [%(id)s].%(ext)s"
+    if number:   # its place in the list it came from
+        template = f"{number} - {template}"
     return {
         "noplaylist": True,
         "playlist_items": "1",   # the page's other videos are not wanted
@@ -447,9 +462,258 @@ def summarize(raw):
         "thumbnail": thumb,
         "extractor": raw.get("extractor_key"),
         "bestHeight": video_formats[0]["height"] if video_formats else None,
+        "subtitles": subtitle_tracks(raw) if HAVE_LIB else [],
         "videoFormats": video_formats,
         "webpage_url": raw.get("webpage_url"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Subtitles
+#
+# A choice is a language code such as "tr", or "auto:tr": the ones a person
+# wrote if there are any, else those the site made by speech recognition.
+#
+# They are added after the download, so that a site which refuses them costs
+# the subtitles and not the video.
+# ---------------------------------------------------------------------------
+
+SUBTITLE_TYPES = ("srt", "vtt", "ttml", "dfxp", "ass", "ssa")
+SUBTITLE_CODECS = {".mp4": "mov_text", ".m4v": "mov_text", ".mov": "mov_text", ".mkv": "srt", ".webm": "webvtt"}
+
+
+class NoSubtitles(RuntimeError):
+    pass
+
+
+def base_language(code):
+    return re.split(r"[-_]", code.lower())[0]
+
+
+def usable_subtitles(tracks):
+    """Without chat replays and the like, which some sites file under subtitles."""
+    return {lang: [f for f in formats or [] if f.get("ext") in SUBTITLE_TYPES]
+            for lang, formats in (tracks or {}).items()
+            if lang not in ("live_chat", "danmaku", "rechat", "comments")
+            and any(f.get("ext") in SUBTITLE_TYPES for f in formats or [])}
+
+
+def automatic_subtitles(info):
+    """Those in the language that is spoken. YouTube also lists translations into
+    150 others, but answers "too many requests" to whoever asks for one."""
+    tracks = usable_subtitles(info.get("automatic_captions"))
+    spoken = [k for k in tracks if k.endswith("-orig")] or \
+             [k for k in tracks if k == info.get("language")] or \
+             (list(tracks) if len(tracks) <= 3 else [])
+    return {k: tracks[k] for k in spoken}
+
+
+def subtitle_tracks(info):
+    written = usable_subtitles(info.get("subtitles"))
+    out = [{"lang": lang, "name": formats[0].get("name")} for lang, formats in written.items()]
+    have = {base_language(lang) for lang in written}
+    for key in automatic_subtitles(info):
+        lang = key.removesuffix("-orig")
+        if base_language(lang) not in have:
+            have.add(base_language(lang))
+            out.append({"lang": f"auto:{lang}", "auto": True})
+    return out[:200]
+
+
+def choose_subtitle(info, wanted):
+    """-> (language, automatic?, formats) or None"""
+    auto, lang = wanted.startswith("auto:"), wanted.removeprefix("auto:")
+    written, automatic = usable_subtitles(info.get("subtitles")), automatic_subtitles(info)
+    for tracks, made in ((written, False), (automatic, True)) if auto else ((written, False),):
+        for fits in (lambda k: k == f"{lang}-orig", lambda k: k == lang,
+                     lambda k: base_language(k) == base_language(lang)):
+            key = next((k for k in tracks if fits(k)), None)
+            if key:
+                return key.removesuffix("-orig"), made, tracks[key]
+    return None
+
+
+CUE_TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{3}) --> (\d+):(\d\d):(\d\d)[,.](\d{3})")
+
+
+def one_at_a_time(srt):
+    """Automatic subtitles overlap, line by line. MP4 has no such thing, so end
+    each one when the next begins."""
+    times = [[int(x) for x in m.groups()] for m in CUE_TIME.finditer(srt)]
+    ms = [((a * 60 + b) * 60 + c) * 1000 + d for t in times for a, b, c, d in (t[:4], t[4:])]
+    starts, ends = ms[::2], ms[1::2]
+    for i, nxt in enumerate(starts[1:]):
+        if starts[i] < nxt < ends[i]:
+            ends[i] = nxt
+    clock = lambda v: f"{v // 3600000:02}:{v // 60000 % 60:02}:{v // 1000 % 60:02},{v % 1000:03}"
+    pairs = iter(zip(starts, ends))
+    return CUE_TIME.sub(lambda m: "{} --> {}".format(*map(clock, next(pairs))), srt)
+
+
+def run_ffmpeg(*args):
+    proc = subprocess.run([FFMPEG_BIN, "-y", "-nostdin", "-loglevel", "error", *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          creationflags=NO_WINDOW)
+    if proc.returncode:
+        raise RuntimeError(f"ffmpeg: {proc.stderr.strip()[-300:]}")
+
+
+def fetch_subtitle(ydl, info, wanted):
+    """-> {"lang", "auto", "text"} with the text in SRT form"""
+    if not FFMPEG_BIN:
+        raise RuntimeError("ffmpeg is needed for subtitles.")
+    found = choose_subtitle(info, wanted)
+    if not found:
+        raise NoSubtitles("This video has none in the language you chose.")
+    lang, auto, formats = found
+    fmt = min(formats, key=lambda f: SUBTITLE_TYPES.index(f["ext"]))
+    with tempfile.TemporaryDirectory(prefix="vidgrab-") as tmp:
+        raw, srt = os.path.join(tmp, f"in.{fmt['ext']}"), os.path.join(tmp, "out.srt")
+        if fmt.get("data") is not None:
+            data = fmt["data"].encode("utf-8")
+        else:
+            ydl.dl(raw, {**fmt, "http_headers": fmt.get("http_headers") or info.get("http_headers")}, subtitle=True)
+            with open(raw, "rb") as fh:
+                data = fh.read()
+        if fmt["ext"] in ("ttml", "dfxp"):
+            text = yt_dlp.utils.dfxp2srt(data)
+        else:
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = data.decode("cp1252", "replace")
+            with open(raw, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            run_ffmpeg("-i", raw, "-f", "srt", srt)
+            with open(srt, encoding="utf-8") as fh:
+                text = fh.read()
+    if not CUE_TIME.search(text):
+        raise RuntimeError("The site sent an empty file.")
+    return {"lang": lang, "auto": auto, "text": one_at_a_time(text) if auto else text}
+
+
+def add_subtitle(path, sub, keep_file):
+    """Put it into the finished video, and next to it if asked."""
+    root, ext = os.path.splitext(path)
+    codec = SUBTITLE_CODECS.get(ext.lower())
+    if keep_file or not codec:
+        with open(f"{root}.{sub['lang']}.srt", "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(sub["text"])
+    if not codec:
+        return
+    code = yt_dlp.utils.ISO639Utils.short2long(base_language(sub["lang"])) or base_language(sub["lang"])
+    out = f"{root}.vidgrab-tmp{ext}"
+    with tempfile.TemporaryDirectory(prefix="vidgrab-") as tmp:
+        srt = os.path.join(tmp, "s.srt")
+        with open(srt, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(sub["text"])
+        try:
+            # -0:s: when it is done again, the old ones go.
+            run_ffmpeg("-i", path, "-i", srt, "-map", "0", "-map", "-0:s", "-map", "1:0", "-dn", "-ignore_unknown",
+                       "-c", "copy", "-c:s", codec, "-metadata:s:s:0", f"language={code}",
+                       "-disposition:s:0", "default", out)
+            for attempt in range(10):   # a virus scanner may be looking at it
+                try:
+                    os.replace(out, path)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.3)
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+
+# ---------------------------------------------------------------------------
+# Lists: playlists, channels, posts with several videos
+# ---------------------------------------------------------------------------
+
+MAX_LIST = 1000
+
+
+@functools.lru_cache(maxsize=256)
+def is_list(url):
+    """Is this address known to be a list, going by yt-dlp's extractor for it?"""
+    if not HAVE_LIB or not web(url) or re.match(r"https?://[^/?#]+/?(?:[?#]|$)", url):
+        return False   # a front page is not a list anyone wants all of
+    try:
+        from yt_dlp.extractor import gen_extractor_classes
+        for ie in gen_extractor_classes():
+            if ie.IE_NAME != "generic" and ie.suitable(url):
+                return "search" not in ie.IE_NAME and (ie.IE_NAME == "youtube:tab" or ie._RETURN_TYPE == "playlist")
+    except Exception as exc:  # noqa: BLE001 - yt-dlp internals; only the offer is lost
+        log("cannot tell whether this is a list:", exc, level="WARN")
+    return False
+
+
+def list_videos(url, referer=None, cookies=None):
+    if not HAVE_LIB:
+        raise RuntimeError("Lists need the yt-dlp Python package. Run: pip install yt-dlp")
+    cand = {"url": url, "referer": referer, "stream": None}
+
+    def read(address):
+        opts = {"quiet": True, "no_warnings": True, "socket_timeout": 20, "skip_download": True, "color": "no_color",
+                "extract_flat": "in_playlist", "playlist_items": f"1:{MAX_LIST + 1}"}
+        opts.update(session_opts({**cand, "url": address}, cookies))
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            add_cookies(ydl, cookies)
+            return ydl.extract_info(address, download=False)
+
+    entries = []
+
+    def collect(info, address, group, depth):
+        found = [(n, e) for n, e in enumerate(info.get("entries") or [], 1) if e]
+        inner = [e for _, e in found if e.get("_type") in ("url", "url_transparent") and is_list(e.get("url"))]
+        if len(inner) > 5 or (inner and depth):
+            raise RuntimeError("This page is a list of playlists. Open one of them first.")
+        for n, e in found:
+            if len(entries) > MAX_LIST:
+                return
+            # A channel's front page: its videos, shorts and live tabs.
+            if e.get("_type") == "playlist" or e in inner:
+                collect(e if e.get("entries") else read(e["url"]), e.get("webpage_url") or e.get("url"),
+                        e.get("title"), depth + 1)
+                continue
+            link = web(e.get("url")) if e.get("_type") in ("url", "url_transparent") else None
+            title = str(e.get("title") or "").strip()
+            if not title and link:
+                title = re.sub(r"[-_]+", " ", link.split("?")[0].rstrip("/").rsplit("/", 1)[-1])
+            entry = {"url": link or address, "id": str(e.get("id") or "")[:300], "title": title[:150] or "Untitled",
+                     "duration": e.get("duration")}
+            if not link:   # no address of its own: the n-th video of that page
+                entry["item"] = n
+            if group:
+                entry["group"] = str(group)[:80]
+            thumbs = [t["url"] for t in e.get("thumbnails") or [] if web(t.get("url"))]
+            if thumbs or web(e.get("thumbnail")):
+                entry["thumbnail"] = thumbs[0] if thumbs else e["thumbnail"]
+            if title in ("[Private video]", "[Deleted video]") or e.get("live_status") == "is_upcoming":
+                entry["off"] = True
+            entries.append(entry)
+
+    info = read(url)
+    collect(info, url, None, 0)
+    if not entries:
+        if re.search(r"[?&]list=RD", url):
+            raise RuntimeError("YouTube makes this mix up as you go, so there is no fixed list to download.")
+        raise RuntimeError("There is only one video here, or the list is private.")
+    more = len(entries) > MAX_LIST
+    del entries[MAX_LIST:]
+    if len(entries) > 300:   # the browser takes 1 MB per message
+        for e in entries:
+            e.pop("thumbnail", None)
+    title = str(info.get("title") or info.get("uploader") or "Playlist")
+    return {"title": title[:200], "url": url, "entries": entries, "more": more}
+
+
+def already_there(outdir, video_id, mode):
+    """The finished file of this video, whatever number the list gave it then."""
+    if not video_id:
+        return None
+    end = f"[{short_id(video_id)}].{'mp3' if mode == 'mp3' else 'mp4'}"
+    with os.scandir(outdir) as files:
+        return next((f.path for f in files if f.name.endswith(end) and f.stat().st_size), None)
 
 
 # ---------------------------------------------------------------------------
@@ -479,14 +743,26 @@ class SkipCounter:
     """yt-dlp logger. A piece the server refuses is skipped with nothing but a
     message, and the download still counts as finished."""
 
-    def __init__(self):
+    def __init__(self, logger):
         self.skipped = 0
+        self.logger = logger
 
-    def debug(self, message):
+    def count(self, level, message):
         if "Skipping fragment" in message:
             self.skipped += 1
+        getattr(self.logger, level)(message)
 
-    info = warning = error = debug
+    def debug(self, message):
+        self.count("debug", message)
+
+    def info(self, message):
+        self.count("info", message)
+
+    def warning(self, message):
+        self.count("warning", message)
+
+    def error(self, message):
+        self.count("error", message)
 
 
 class NoPicture(RuntimeError):
@@ -583,9 +859,11 @@ def try_each(cands, attempt, give_up=lambda exc: False):
 def extract(ydl, cand):
     # A stream's address can look like a page of the site it came from, and
     # that extractor is what failed in the first place.
-    info = first_entry(ydl.extract_info(cand["url"], download=False,
-                                        force_generic_extractor=bool(cand["stream"])))
+    found = ydl.extract_info(cand["url"], download=False, force_generic_extractor=bool(cand["stream"]))
+    info = first_entry(found)
     check_guess(info, cand)
+    if found is not info and not guessed(info) and found.get("extractor_key") != "Generic":
+        info["siblings"] = found.get("playlist_count")
     return info
 
 
@@ -599,6 +877,8 @@ def probe(url, referer=None, cookies=None, page=None, streams=None, page_title=N
         if cand["stream"] and formats and all(f.get("vcodec") == "none" for f in formats):
             raise NoPicture()
         out = summarize(raw)
+        if (raw.get("siblings") or 0) > 1:
+            out["list"] = cand["url"]
         out["title"] = clean_title(raw) or "Untitled"
         if cand["stream"]:
             out["title"] = cand.get("title") or page_title or out["title"]
@@ -609,12 +889,14 @@ def probe(url, referer=None, cookies=None, page=None, streams=None, page_title=N
     streams = [s for s in streams or [] if s["kind"] != "audio"]
     cand, out = try_each(candidates(url, referer, page, streams), attempt)
     RESOLVED[(url, page)] = cand
+    out["list"] = next((u for u in (page, referer, url) if u and is_list(u)), out.get("list"))
     return out
 
 
 def probe_lib(cand, cookies):
     opts = {"noplaylist": True, "quiet": True, "no_warnings": True, "socket_timeout": 20,
-            "skip_download": True, "playlist_items": "1", "color": "no_color"}
+            "skip_download": True, "playlist_items": "1", "color": "no_color",
+            "writesubtitles": True}   # some sites are only asked for them when wanted
     opts.update(session_opts(cand, cookies))
     with yt_dlp.YoutubeDL(opts) as ydl:
         add_cookies(ydl, cookies)
@@ -749,19 +1031,22 @@ def sound_only(path):
     return "audio" in kinds and "video" not in kinds
 
 
-def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None, title_hint=None):
+def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None, title_hint=None, extra=None):
     url = cand["url"]
+    extra = extra or {}
+    wants_subs = extra.get("subs") if mode != "mp3" else None
     # base: bytes of the streams already finished, so that video + audio count
     # as one download.
     state = {"file": None, "title": None, "last": 0.0, "stage": "video",
-             "base": 0, "expected": 0, "single": False, "pieces": 0}
-    skips = SkipCounter()
+             "base": 0, "expected": 0, "single": False, "pieces": 0, "aside": False}
 
     def check_cancel():
         if CANCELED.get(job_id):
             raise Canceled()
 
     def progress_hook(d):
+        if state["aside"]:   # that is the subtitle file
+            return
         if d.get("filename") and d["filename"] not in temps:
             temps.append(d["filename"])
         check_cancel()
@@ -818,7 +1103,7 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
     def post_hook(path):
         state["file"] = path
 
-    opts = common_opts(outdir, title_hint)
+    opts = common_opts(outdir, title_hint, extra.get("number"))
     # Fetching an HLS/DASH manifest means hundreds of small temp files. Doing
     # that four at a time is where Windows file-access races actually bite,
     # and the throughput gain is small, so serialise them.
@@ -828,13 +1113,18 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [pp_hook],
         "post_hooks": [post_hook],
-        "logger": skips,
     })
     opts.update(session_opts(cand, cookies))
+    skips = opts["logger"] = SkipCounter(opts["logger"])
+    if extra.get("item"):
+        opts.update(noplaylist=False, playlist_items=str(extra["item"]))
+    if wants_subs:
+        opts["writesubtitles"] = True   # for the lookup; see "Subtitles" for the rest
 
     if mode == "mp3":
         kbps = int(quality) if str(quality).isdigit() else 192
         opts["format"] = "bestaudio/best"
+        opts["final_ext"] = "mp3"   # so that a finished one is recognized
         opts["postprocessors"] = [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": str(kbps)},
             {"key": "FFmpegMetadata"},
@@ -860,6 +1150,22 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
              total=state["expected"] or None, thumbnail=info.get("thumbnail"), source=url,
              height=resolution(info) if mode != "mp3" else None)
 
+        sub = None
+        if wants_subs:   # now, because the links to them do not last
+            state["aside"] = True
+            try:
+                sub = fetch_subtitle(ydl, info, wants_subs)
+            except NoSubtitles as exc:
+                extra["note"] = f"No subtitles: {exc}"
+            except Exception as exc:  # noqa: BLE001 - the video matters more
+                extra["note"] = failed("subtitles failed", exc,
+                                       f"Saved without subtitles: {clean_error(str(exc)) or type(exc).__name__}")
+            state["aside"] = False
+            check_cancel()
+            ydl.params["writesubtitles"] = False
+            for key in ("subtitles", "automatic_captions", "requested_subtitles"):
+                info.pop(key, None)
+
         result = ydl.process_ie_result(info, download=True)
 
     path = state["file"]
@@ -874,6 +1180,13 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
         if path and os.path.exists(path):
             os.remove(path)
         raise Incomplete(skips.skipped, state["pieces"])
+    if sub and path and os.path.exists(path):
+        check_cancel()
+        emit(job_id, "progress", percent=98.0, stage="subtitles", title=state["title"])
+        try:
+            add_subtitle(path, sub, extra.get("srt"))
+        except Exception as exc:  # noqa: BLE001
+            extra["note"] = failed("subtitles failed", exc, f"Saved without subtitles: {exc}")
     return path, state["title"]
 
 
@@ -997,8 +1310,9 @@ def download_bin(job_id, cand, mode, quality, outdir, cookies=None, title_hint=N
 
 
 def run_download(job_id, url, mode, quality, outdir, referer=None, cookies=None, title_hint=None,
-                 page=None, streams=None, stream=None, page_title=None, private=False):
+                 page=None, streams=None, stream=None, page_title=None, private=False, extra=None):
     CONTEXT.ref, CONTEXT.private = job_id, private
+    extra = extra or {}
     log("download", mode, quality, url, "on", page)
     temps = []   # output paths touched so far, to clean up or resume later
     seen = {"bytes": 0}
@@ -1009,7 +1323,7 @@ def run_download(job_id, url, mode, quality, outdir, referer=None, cookies=None,
         seen["bytes"] = 0
         hint = title_hint or ((cand.get("title") or page_title) if cand["stream"] else None)
         if HAVE_LIB:
-            path, title = download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies, hint)
+            path, title = download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies, hint, extra)
         else:
             path, title = download_bin(job_id, cand, mode, quality, outdir, cookies, hint)
         if mode != "mp3" and cand["stream"] in ("manifest", "video") and sound_only(path):
@@ -1025,11 +1339,23 @@ def run_download(job_id, url, mode, quality, outdir, referer=None, cookies=None,
     try:
         if mode != "mp3":
             streams = [s for s in streams or [] if s["kind"] != "audio"]
-        cand, (path, title) = try_each(candidates(url, referer, page, streams, stream), attempt, give_up)
-        if not stream:
-            RESOLVED[(url, page)] = cand
+        path = already_there(outdir, extra.get("known"), mode)
+        if path:
+            title, extra["note"] = None, "It was in the folder already."
+        else:
+            # Not all at once: a site that is asked for a whole list in one go
+            # soon refuses.
+            until = time.time() + (extra.get("wait") or 0)
+            while time.time() < until:
+                if CANCELED.get(job_id):
+                    raise Canceled()
+                time.sleep(0.2)
+            tries = candidates(url, referer, page, streams, stream)
+            cand, (path, title) = try_each(tries[:1] if extra.get("item") else tries, attempt, give_up)
+            if not stream and not extra.get("item"):
+                RESOLVED[(url, page)] = cand
         size = os.path.getsize(path) if path and os.path.exists(path) else None
-        event, details = "done", {"file": path, "title": title, "total": size}
+        event, details = "done", {"file": path, "title": title, "total": size, "note": extra.get("note")}
     except Exception as exc:  # noqa: BLE001 - anything here belongs in the UI
         event = "error"
         stopped = CANCELED.get(job_id)
@@ -1164,7 +1490,7 @@ def request_of(msg):
 def handle(msg):
     rpc = msg.get("rpc")
     command = msg.get("command")
-    CONTEXT.ref = msg.get("jobId") or (f"p{rpc}-{os.getpid()}" if command == "probe" else None)
+    CONTEXT.ref = msg.get("jobId") or (f"p{rpc}-{os.getpid()}" if command in ("probe", "list") else None)
     CONTEXT.private = bool(msg.get("private"))
 
     try:
@@ -1174,12 +1500,30 @@ def handle(msg):
         elif command == "probe":
             send({"rpc": rpc, "ok": True, "info": probe(**request_of(msg))})
 
+        elif command == "isList":
+            send({"rpc": rpc, "ok": True, "list": is_list(msg.get("url"))})
+
+        elif command == "list":
+            req = request_of(msg)
+            send({"rpc": rpc, "ok": True, **list_videos(req["url"], req["referer"], req["cookies"])})
+
         elif command == "download":
             job_id = msg["jobId"]
             req = request_of(msg)
             quality = msg.get("quality") or "best"
             quality = quality if quality == "best" else int(quality)
             outdir = resolve_outdir(msg.get("outdir"))
+            if folder_name(msg.get("folder")):
+                outdir = os.path.join(outdir, folder_name(msg["folder"]))
+                os.makedirs(outdir, exist_ok=True)
+            extra = {
+                "subs": msg["subs"] if re.fullmatch(r"(auto:)?[\w-]{1,30}", str(msg.get("subs") or "")) else None,
+                "srt": bool(msg.get("srt")),
+                "number": msg["number"] if re.fullmatch(r"\d{1,5}", str(msg.get("number") or "")) else None,
+                "item": int(msg["item"]) if msg.get("item") else None,
+                "known": msg.get("known") if isinstance(msg.get("known"), str) else None,
+                "wait": min(30, max(0, float(msg.get("wait") or 0))),
+            }
             if msg.get("mode") == "mp3" and not FFMPEG_BIN:
                 raise RuntimeError("ffmpeg is required for MP3 output but was not found on PATH.")
             with JOBS_LOCK:
@@ -1189,7 +1533,7 @@ def handle(msg):
                 target=run_download,
                 args=(job_id, req["url"], msg.get("mode", "mp4"), quality,
                       outdir, req["referer"], req["cookies"], msg.get("titleHint"),
-                      req["page"], req["streams"], msg.get("stream"), req["page_title"], CONTEXT.private),
+                      req["page"], req["streams"], msg.get("stream"), req["page_title"], CONTEXT.private, extra),
                 daemon=True,
             ).start()
 

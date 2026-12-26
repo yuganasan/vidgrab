@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Choose videos - VidGrab</title>
+  <link rel="icon" href="../icons/icon.svg">
+  <link rel="stylesheet" href="list.css">
+</head>
+<body>
+  <header>
+    <h1 id="title">Reading the list…</h1>
+    <p id="about">A long one can take a minute.</p>
+  </header>
+
+  <div id="tools" class="tools" hidden>
+    <label class="all"><input type="checkbox" id="all"> <span id="count"></span></label>
+    <input type="search" id="find" placeholder="Filter by title" aria-label="Filter by title" spellcheck="false">
+  </div>
+
+  <ol id="rows"></ol>
+
+  <footer id="foot" hidden>
+    <div class="fields">
+      <label>Format
+        <select id="format">
+          <optgroup label="Video, MP4">
+            <option value="mp4:best">Best available</option>
+            <option value="mp4:2160">Up to 2160p</option>
+            <option value="mp4:1440">Up to 1440p</option>
+            <option value="mp4:1080">Up to 1080p</option>
+            <option value="mp4:720">Up to 720p</option>
+            <option value="mp4:480">Up to 480p</option>
+            <option value="mp4:360">Up to 360p</option>
+          </optgroup>
+          <optgroup label="Audio, MP3">
+            <option value="mp3:320">320 kbps</option>
+            <option value="mp3:192">192 kbps</option>
+            <option value="mp3:128">128 kbps</option>
+          </optgroup>
+        </select>
+      </label>
+      <label id="subs-field">Subtitles <select id="subs"></select></label>
+    </div>
+    <div class="where">
+      <span>Saved in a folder of its own in <b id="dir"></b></span>
+      <button id="change" type="button">Change</button>
+    </div>
+    <button id="go" class="primary" type="button"></button>
+    <p id="error" role="alert" hidden></p>
+  </footer>
+  <script src="../subs.js"></script>
+  <script src="list.js"></script>
+</body>
+</html>

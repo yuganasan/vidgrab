@@ -62,9 +62,15 @@
 
     <section class="card list" id="quality-list" role="listbox" aria-label="Quality"></section>
 
+    <label id="subs-field" class="field inline" hidden>
+      <span>Subtitles</span>
+      <select id="subs"></select>
+    </label>
+
     <button id="go" class="primary big" type="button" disabled>
       <span id="go-label">Download</span>
     </button>
+    <button id="go-list" class="secondary" type="button" hidden>Choose from the whole list…</button>
 
     <section class="jobs" id="jobs"></section>
   </main>
@@ -110,6 +116,17 @@
     </label>
 
     <label class="field">
+      <span>Subtitles, when a video has them</span>
+      <select id="s-subs"></select>
+    </label>
+
+    <label class="field switch">
+      <span>Also save subtitles as an .srt file<br><small>They are always put into the video. Some TVs
+        only read the separate file.</small></span>
+      <input type="checkbox" id="s-srt">
+    </label>
+
+    <label class="field">
       <span>Save to folder</span>
       <input type="text" id="s-dir" spellcheck="false" placeholder="(default) Downloads\VidGrab">
     </label>
@@ -150,6 +167,7 @@
     <p class="hint" id="caps"></p>
   </section>
 
+  <script src="../subs.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

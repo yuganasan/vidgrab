@@ -485,6 +485,7 @@
   let suppressClick = false;
   let dodge = { right: 0, down: 0, at: 0, video: null };
   let onceDir = null;       // folder for the next download only
+  let subs;                 // subtitles for the next download; undefined: as usual
   let menu = null;          // last renderPanel() arguments, to redraw in place
 
   function setState(name) {
@@ -783,6 +784,7 @@
     if (!root) return;
     open = false;
     onceDir = null;
+    subs = undefined;
     root.classList.remove("open");
     moreBtn.setAttribute("aria-expanded", "false");
   }
@@ -806,9 +808,9 @@
     b.querySelector(".name").textContent = name;
     b.querySelector(".meta").textContent = meta || "";
     b.addEventListener("click", () => {
-      const dir = onceDir;
+      const dir = onceDir, picked = mode === "mp4" ? subs : undefined;
       closePanel();
-      startDownload(mode, quality, url, dir);
+      startDownload(mode, quality, url, dir, picked);
     });
     return b;
   }
@@ -836,6 +838,66 @@
         panel.querySelector(".dest .k").textContent = (res && res.error) || "Could not open the folder dialog";
       }
     });
+    return b;
+  }
+
+  function langName(track) {
+    const code = track.lang.replace("auto:", "");
+    let name = track.name;
+    try { name = new Intl.DisplayNames(["en"], { type: "language" }).of(code) || name; } catch { /* a code of the site's own */ }
+    return `${name || code}${track.auto ? " (automatic)" : ""}`;
+  }
+
+  // The track that a remembered choice comes down to on this video.
+  function subTrack(tracks) {
+    const want = subs === undefined ? settings.subtitles : subs;
+    if (!want) return null;
+    const base = (l) => l.replace("auto:", "").split(/[-_]/)[0].toLowerCase();
+    return tracks.find((t) => t.lang === want) ||
+      tracks.find((t) => base(t.lang) === base(want) && (!t.auto || want.startsWith("auto:"))) || null;
+  }
+
+  function subsRow(data) {
+    const now = subTrack(data.info.subtitles);
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "item";
+    b.innerHTML = `<span class="dot"></span><span class="name">Subtitles</span><span class="meta"></span>`;
+    b.querySelector(".meta").textContent = `${now ? langName(now) : "Off"} ›`;
+    b.addEventListener("click", () => subsMenu(data));
+    return b;
+  }
+
+  function subsMenu(data) {
+    panel.replaceChildren();
+    const now = subTrack(data.info.subtitles);
+    const line = (text, on, click) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "item" + (on ? " default" : "");
+      b.innerHTML = `<span class="dot"></span><span class="name"></span>`;
+      b.querySelector(".name").textContent = text;
+      b.addEventListener("click", click);
+      panel.appendChild(b);
+    };
+    line("‹ Back", false, () => renderPanel("ready", data));
+    const pick = (value) => () => { subs = value; renderPanel("ready", data); };
+    line("Off", !now, pick(null));
+    // Languages the reader knows come first; TED has fifty.
+    const mine = navigator.languages.map((l) => l.split("-")[0]);
+    const rank = (t) => { const i = mine.indexOf(t.lang.replace("auto:", "").split("-")[0]); return i < 0 ? 99 : i; };
+    for (const t of [...data.info.subtitles].sort((a, b) => rank(a) - rank(b) || langName(a).localeCompare(langName(b)))) {
+      line(langName(t), t === now, pick(t.lang));
+    }
+    panel.scrollTop = 0;
+  }
+
+  function listRow(url) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "item";
+    b.innerHTML = `<span class="dot"></span><span class="name">Choose from the whole list…</span>`;
+    b.addEventListener("click", () => { closePanel(); send({ type: "vg:openList", url }); });
     return b;
   }
 
@@ -913,11 +975,13 @@
     ].filter(Boolean).join("  ·  ");
     panel.appendChild(head);
     panel.appendChild(destRow(data.caps));
+    if (info.list) panel.appendChild(listRow(info.list));
 
     const vg = document.createElement("div");
     vg.className = "group";
     vg.innerHTML = `${ICONS.film}<span>Video · MP4</span>`;
     panel.appendChild(vg);
+    if ((info.subtitles || []).length) panel.appendChild(subsRow(data));
 
     panel.appendChild(row({
       name: "Best available",
@@ -1047,7 +1111,7 @@
   }
 
   // outdir: a folder for this download only.
-  async function startDownload(mode, quality, urlOverride, outdir) {
+  async function startDownload(mode, quality, urlOverride, outdir, subtitles) {
     clearTimeout(resetTimer);
     setState("busy");
     fill.style.width = "2%";
@@ -1060,6 +1124,7 @@
       url: urlOverride || targetUrl,
       ...videoFacts(),
       mode, quality, outdir,
+      ...(subtitles !== undefined && { subs: subtitles }),
     });
     if (!res || !res.ok) {
       activeJob = null;
