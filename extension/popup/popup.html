@@ -41,7 +41,8 @@
         <button id="mode-mp3" type="button" role="tab">Audio only</button>
       </div>
       <div id="quality-list" role="listbox" aria-label="Quality"></div>
-      <label id="subs-field" hidden><span>Subtitles</span><select id="subs"></select></label>
+      <label id="type-field" class="field"><span>File type</span><select id="type"><option value="track">MP4</option><option value="mkv">MKV</option><option value="burn">MP4, hardcoded subtitles</option></select></label>
+      <label id="subs-field" class="field" hidden><span>Subtitles</span><select id="subs"></select></label>
       <button id="go" class="btn primary" type="button" disabled><span id="go-label">Download</span></button>
     </div>
     <button id="go-list" class="btn" type="button" data-icon="list" hidden>Choose from the whole list…</button>

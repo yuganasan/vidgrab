@@ -504,6 +504,7 @@
   let suppressClick = false;
   let dodge = { right: 0, down: 0, at: 0, video: null };
   let onceDir = null;       // folder for the next download only
+  let fileType;             // of the next download; undefined: as usual
   let subs;                 // subtitles for the next download; undefined: as usual
   let menu = null;          // last renderPanel() arguments, to redraw in place
 
@@ -803,7 +804,7 @@
     if (!root) return;
     open = false;
     onceDir = null;
-    subs = undefined;
+    subs = fileType = undefined;
     root.classList.remove("open");
     moreBtn.setAttribute("aria-expanded", "false");
   }
@@ -827,7 +828,7 @@
     b.querySelector(".name").textContent = name;
     b.querySelector(".meta").textContent = meta || "";
     b.addEventListener("click", () => {
-      const dir = onceDir, picked = mode === "mp4" ? subs : undefined;
+      const dir = onceDir, picked = mode === "mp4" ? { subs, type: fileType } : {};
       closePanel();
       startDownload(mode, quality, url, dir, picked);
     });
@@ -880,29 +881,55 @@
       tracks.find((t) => base(t.lang) === base(want) && (!t.auto || want.startsWith("auto:"))) || null;
   }
 
-  function subsRow(data) {
-    const now = subTrack(data.info.subtitles);
+  // A row that leads to a menu of its own.
+  function choiceRow(name, value, go) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "item";
-    b.innerHTML = `<span class="dot"></span><span class="name">Subtitles</span><span class="meta"></span>`;
-    b.querySelector(".meta").textContent = `${now ? langName(now) : "Off"} ›`;
-    b.addEventListener("click", () => subsMenu(data));
+    b.innerHTML = `<span class="dot"></span><span class="name"></span><span class="meta"></span>`;
+    b.querySelector(".name").textContent = name;
+    b.querySelector(".meta").textContent = `${value} ›`;
+    b.addEventListener("click", go);
     return b;
+  }
+
+  function line(text, on, click) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "item" + (on ? " default" : "");
+    b.innerHTML = `<span class="dot"></span><span class="name"></span>`;
+    b.querySelector(".name").textContent = text;
+    b.addEventListener("click", click);
+    panel.appendChild(b);
+  }
+
+  const TYPES = { track: "MP4", mkv: "MKV", burn: "MP4, hardcoded subtitles" };
+  // Nothing to hardcode in a video without subtitles. (A bare stream may have some.)
+  const canBurn = (state, data) => state !== "ready" || !!subTrack(data.info.subtitles || []);
+  function typeNow(state, data) {
+    const type = fileType || (TYPES[settings.subtitlesAs] ? settings.subtitlesAs : "track");
+    return type === "burn" && !canBurn(state, data) ? "track" : type;
+  }
+  const typeRow = (state, data) => choiceRow("File type", TYPES[typeNow(state, data)], () => typeMenu(state, data));
+
+  function typeMenu(state, data) {
+    panel.replaceChildren();
+    line("‹ Back", false, () => renderPanel(state, data));
+    for (const [type, name] of Object.entries(TYPES)) {
+      if (type === "burn" && !canBurn(state, data)) continue;
+      line(name, type === typeNow(state, data), () => { fileType = type; renderPanel(state, data); });
+    }
+    panel.scrollTop = 0;
+  }
+
+  function subsRow(data) {
+    const now = subTrack(data.info.subtitles);
+    return choiceRow("Subtitles", now ? langName(now) : "Off", () => subsMenu(data));
   }
 
   function subsMenu(data) {
     panel.replaceChildren();
     const now = subTrack(data.info.subtitles);
-    const line = (text, on, click) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "item" + (on ? " default" : "");
-      b.innerHTML = `<span class="dot"></span><span class="name"></span>`;
-      b.querySelector(".name").textContent = text;
-      b.addEventListener("click", click);
-      panel.appendChild(b);
-    };
     line("‹ Back", false, () => renderPanel("ready", data));
     const pick = (value) => () => { subs = value; renderPanel("ready", data); };
     line("Off", !now, pick("off"));
@@ -967,6 +994,7 @@
       note.textContent = `${data.error || "Could not read this page."} These are the streams it loaded:`;
       panel.appendChild(note);
       panel.appendChild(destRow(data.caps));
+      panel.appendChild(typeRow(state, data));
       streamRows("Detected streams", data.media);
 
       const sep = document.createElement("div");
@@ -1002,8 +1030,9 @@
 
     const vg = document.createElement("div");
     vg.className = "group";
-    vg.innerHTML = `${ICONS.film}<span>Video, MP4</span>`;
+    vg.innerHTML = `${ICONS.film}<span>Video</span>`;
     panel.appendChild(vg);
+    panel.appendChild(typeRow(state, data));
     if ((info.subtitles || []).length) panel.appendChild(subsRow(data));
 
     panel.appendChild(row({
@@ -1046,7 +1075,7 @@
     if (data.caps && data.caps.ffmpeg === false) {
       const w = document.createElement("div");
       w.className = "msg err";
-      w.textContent = "ffmpeg not found - MP3 and high-resolution MP4 need it. See the popup for setup.";
+      w.textContent = "ffmpeg not found - MP3 and high-resolution video need it. See the popup for setup.";
       panel.appendChild(w);
     }
 
@@ -1135,7 +1164,7 @@
   }
 
   // outdir: a folder for this download only.
-  async function startDownload(mode, quality, urlOverride, outdir, subtitles) {
+  async function startDownload(mode, quality, urlOverride, outdir, picked = {}) {
     clearTimeout(resetTimer);
     setState("busy");
     fill.style.width = "2%";
@@ -1148,7 +1177,8 @@
       url: urlOverride || targetUrl,
       ...videoFacts(),
       mode, quality, outdir,
-      ...(subtitles !== undefined && { subs: subtitles, keepSubs: true }),
+      ...(picked.subs !== undefined && { subs: picked.subs, keepSubs: true }),
+      ...(picked.type && { subsAs: picked.type }),
     });
     if (!res || !res.ok) {
       activeJob = null;
@@ -1178,19 +1208,33 @@
 
   // A playlist or subtitle file that the server only gives to this page.
   // Firefox: content.fetch is the page's own, with its Referer.
-  async function readForPlayer(url) {
+  async function readForPlayer(url, peek) {
     try {
       const get = typeof content !== "undefined" && content.fetch ? content.fetch.bind(content) : fetch;
       const res = await get(url, { signal: AbortSignal.timeout(4000) });
       if (!res.ok || Number(res.headers.get("content-length")) > 5e6) return { text: null };
       const text = await res.text();
+      if (peek && !/^\uFEFF?\s*WEBVTT|^\uFEFF?\s*\[Script Info\]|^\s*\d\d:\d\d:\d\d[,.]\d{3} --> /m.test(text.slice(0, 2000))) return { text: null };
       return { text: text.length < 5e6 ? text : null };
     } catch { return { text: null }; }
   }
 
+  // Room for about 25 letters.
+  function busyLabel(j) {
+    const percent = `${Math.round(j.percent || 0)}%`;
+    if (j.stage === "updating") return "Updating…";
+    if (j.wait) return `${percent} · Site busy, ${j.wait} s`;
+    const name = {
+      video: "Picture", audio: "Sound", merging: "Joining", converting: "Converting", sound: "Sound",
+      subtitles: "Subtitles", mkv: "MKV", burning: "Subtitles",
+    }[j.stage];
+    if (name && j.steps && j.steps.length > 1) return `${percent} · ${name} (${j.step + 1}/${j.steps.length})`;
+    return [percent, j.speed].filter(Boolean).join(" · ");
+  }
+
   api.runtime.onMessage.addListener((msg) => {
     if (!msg) return;
-    if (msg.type === "vg:read") return readForPlayer(msg.url);
+    if (msg.type === "vg:read") return readForPlayer(msg.url, msg.peek);
     if (msg.type === "vg:frameTarget") { reportTarget(msg.nonce); return; }
     if (msg.type === "vg:settings" && msg.settings) {
       settings = { ...settings, ...msg.settings };
@@ -1208,13 +1252,7 @@
     } else if (j.status === "running" || j.status === "queued") {
       setState("busy");
       fill.style.width = `${Math.max(2, Math.min(100, j.percent || 0))}%`;
-      labelEl.textContent = j.stage === "merging"
-        ? "Merging…"
-        : j.stage === "converting"
-          ? "Converting…"
-          : j.stage === "updating"
-            ? "Updating…"
-            : [`${Math.round(j.percent || 0)}%`, j.speed].filter(Boolean).join(" · ");
+      labelEl.textContent = busyLabel(j);
     } else if (j.status === "done") {
       setState("done");
       fill.style.width = "100%";

@@ -23,9 +23,9 @@
 
   <footer id="foot" hidden>
     <div class="fields">
-      <label>Format
+      <label>Quality
         <select id="format">
-          <optgroup label="Video, MP4">
+          <optgroup label="Video">
             <option value="mp4:best">Best available</option>
             <option value="mp4:2160">Up to 2160p</option>
             <option value="mp4:1440">Up to 1440p</option>
@@ -41,6 +41,7 @@
           </optgroup>
         </select>
       </label>
+      <label id="type-field">File type <select id="type"><option value="track">MP4</option><option value="mkv">MKV</option><option value="burn">MP4, hardcoded subtitles</option></select></label>
       <label id="subs-field">Subtitles <select id="subs"></select></label>
     </div>
     <div class="where">

@@ -245,7 +245,13 @@ Where the site has them, the menu and the popup offer subtitles. They are put in
 the MP4 (as `mov_text`, which every common player reads), and next to it as an `.srt`
 file if you turn that on in the settings. The last choice is remembered for one-click
 downloads. "Automatic" ones come from the site's speech recognition and contain
-mistakes. YouTube's machine translations are not offered, because YouTube refuses
+mistakes. "File type" in the menu, the popup
+and the settings decides how they are added: soft, as a track in the MP4 that you
+turn on in the player (VLC ignores the mark that asks for it to be on), soft in an
+MKV, where VLC turns them on by itself, or hardcoded into the picture. The last one
+works in every player and on phones, but the video is encoded again (on the graphics
+chip where there is one, else with x264), and they cannot be turned off. HDR videos
+get the track instead. "MKV" also applies to videos without subtitles. YouTube's machine translations are not offered, because YouTube refuses
 them. A site that refuses its subtitles costs you the subtitles, not the video; the
 downloads window says so.
 

@@ -98,6 +98,7 @@ class YtdlpLogger:
 
     def __init__(self, ref, private=False):
         self.ref, self.private = ref, private
+        self.errors = 0
 
     def _write(self, level, text):
         if not self.private:
@@ -105,7 +106,12 @@ class YtdlpLogger:
 
     def debug(self, text):
         # Progress would drown the rest.
-        if "already been downloaded" in str(text) or not re.match(r"\[(download|debug)\]", str(text)):
+        text = str(text)
+        if "Got error" in text:   # why a piece had to be asked for again
+            self.errors += 1
+            if self.errors <= 20:
+                self._write("DEBUG", text.strip())
+        elif "already been downloaded" in text or "Skipping fragment" in text or not re.match(r"\[(download|debug)\]", str(text)):
             self._write("DEBUG", text)
 
     def info(self, text):

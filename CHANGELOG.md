@@ -2,6 +2,19 @@
 
 The lines under a version are shown to people before they agree to the update.
 
+## 1.9.0
+
+- File type, in the menu, the popup and the settings: MP4, MKV (VLC turns the subtitles on automatically), or MP4 with hardcoded subtitles, which show in every player and on phones.
+- The progress bar shows the steps: picture, sound, joining, subtitles. When a busy site makes VidGrab wait, it says so and counts down.
+- The progress of videos whose sound comes separately no longer starts at 85%, and it never runs backwards.
+
+## 1.8.3
+
+- Pressing download twice no longer starts the same video twice. The two spoiled each other's file.
+- When a busy site refuses a piece of the video, VidGrab waits and asks again instead of giving up at once.
+- A video whose sound is incomplete is no longer saved as finished. If a few seconds are missing, it says so.
+- Subtitles are also recognised where the site does not say that they are subtitles.
+
 ## 1.8.1
 
 - Videos from sites that send the sound separately are no longer silent. You get the language that was playing.

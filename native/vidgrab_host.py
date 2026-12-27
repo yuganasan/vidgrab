@@ -11,7 +11,9 @@ Commands (request has an "rpc" id, reply echoes it):
     isList   {url}                    -> is that worth offering for this address
     download {jobId,url,mode,quality,outdir, page, streams}
                                       subs, srt: which subtitles, and whether to keep a
-                                      copy as a file; folder, number, item, known: for
+                                      copy as a file; subsAs: "track", "mkv" or
+                                      "burn", see add_subtitle ("mkv" also without
+                                      subtitles); folder, number, item, known: for
                                       a video that was picked from a list
                                       page: the tab's address when url is a frame
                                       inside it; streams: what the page was seen
@@ -26,7 +28,9 @@ Commands (request has an "rpc" id, reply echoes it):
 
 Downloads also emit unsolicited events: {event, jobId, ...}. A background
 yt-dlp update emits {event: "ytdlp-updated", version}; the extension restarts
-the host when idle so the new version is loaded.
+the host when idle so the new version is loaded. "progress" carries percent (of
+everything), steps (their names), step (its index), part (percent of that step) and
+wait (seconds until a busy site is asked again).
 
 IMPORTANT: stdout is the wire. The real stdout fd is duped away at import
 time and sys.stdout is repointed at stderr so that a stray print() from any
@@ -37,6 +41,7 @@ import functools
 import glob
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -52,7 +57,7 @@ import updates
 import vlog
 import ytdlp_update
 
-HOST_VERSION = "1.8.1"
+HOST_VERSION = "1.9.0"
 
 # ---------------------------------------------------------------------------
 # Wire
@@ -660,42 +665,156 @@ def fetch_subtitle(ydl, info, wanted):
     return {"lang": lang, "auto": auto, "text": one_at_a_time(text) if auto else text}
 
 
-def remux(path, *args):
-    """Rewrite a finished file with ffmpeg; it is input 0. All or nothing."""
-    root, ext = os.path.splitext(path)
-    out = f"{root}.vidgrab-tmp{ext}"
-    try:
-        run_ffmpeg("-i", path, *args, out)
+def remux(path, *args, ext=None, run=run_ffmpeg, keep=False):
+    """Rewrite a finished file with ffmpeg; it is input 0. All or nothing.
+    -> its path, which is a new one if it gets another ending. keep: then the
+    old one stays, because it was there before this download"""
+    root, old = os.path.splitext(path)
+    final = root + (ext or old)
+    out = f"{root}.vidgrab-tmp{ext or old}"
+
+    def insist(action, *names):
         for attempt in range(10):   # a virus scanner may be looking at it
             try:
-                os.replace(out, path)
-                break
+                return action(*names)
             except PermissionError:
                 if attempt == 9:
                     raise
                 time.sleep(0.3)
+
+    try:
+        run("-i", path, *args, out)
+        insist(os.replace, out, final)
+        if final != path and not keep:
+            insist(os.remove, path)
+        return final
     finally:
         if os.path.exists(out):
-            os.remove(out)
+            insist(os.remove, out)
 
 
-def add_subtitle(path, sub, keep_file):
-    """Put it into the finished video, and next to it if asked."""
+# The graphics chip first: several times faster, and the computer stays usable.
+ENCODERS = (
+    ("h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "24", "-b:v", "0"),
+    ("h264_qsv", "-global_quality", "23"),
+    ("h264_amf", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23"),
+    ("h264_videotoolbox", "-q:v", "65"),
+    ("libx264", "-preset", "veryfast", "-crf", "21"),
+)
+BURNT = "VidGrab: subtitles in the picture"   # the mark on such a video track
+
+
+@functools.lru_cache(maxsize=1)
+def encoders():
+    """Those that work here. ffmpeg lists them all, whatever the computer has."""
+    def works(args):
+        try:
+            run_ffmpeg("-f", "lavfi", "-i", "color=s=640x360:d=0.2", "-pix_fmt", "yuv420p", "-c:v", *args, "-f", "null", "-")
+            return True
+        except RuntimeError:
+            return False
+    chip = next((e for e in ENCODERS[:-1] if works(e)), None)
+    return [e for e in (chip, ENCODERS[-1]) if e]
+
+
+def picture(path):
+    """What ffprobe says about the video track"""
+    if not FFPROBE_BIN:
+        return {}
+    proc = subprocess.run([FFPROBE_BIN, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                           "stream=color_transfer:stream_tags", "-of", "json", path], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    try:
+        return (json.loads(proc.stdout).get("streams") or [{}])[0]
+    except ValueError:
+        return {}
+
+
+def is_burnt(path):
+    return BURNT in {str(v) for v in (picture(path).get("tags") or {}).values()}
+
+
+def burn_subtitle(job_id, path, sub, progress):
+    """Draw it on the picture, so every player shows it. -> the new path"""
+    if picture(path).get("color_transfer") in ("smpte2084", "arib-std-b67"):
+        raise RuntimeError("not possible for HDR video")
+    seconds = max(tracks_in(path).values(), default=0)
+
+    with tempfile.TemporaryDirectory(prefix="vidgrab-") as tmp:
+        with open(os.path.join(tmp, "s.srt"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(sub["text"])
+
+        def run(*args):
+            started = time.time()
+            with open(os.path.join(tmp, "errors"), "w+", encoding="utf-8", errors="replace") as errors:
+                # In the folder of the subtitles: a path in a filter needs three kinds of quoting.
+                proc = subprocess.Popen(
+                    [FFMPEG_BIN, "-y", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats", *args],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, text=True, cwd=tmp,
+                    creationflags=NO_WINDOW | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+                with JOBS_LOCK:
+                    PROCS[job_id] = proc   # "cancel" ends it
+                try:
+                    for line in proc.stdout:
+                        at = re.match(r"out_time_us=(\d+)", line)
+                        if at and seconds:
+                            part = min(1, int(at[1]) / 1e6 / seconds)
+                            progress(part, (time.time() - started) * (1 - part) / part if part > 0.01 else None)
+                        if CANCELED.get(job_id):
+                            break
+                finally:
+                    if CANCELED.get(job_id):
+                        proc.kill()
+                    proc.stdout.close()
+                    proc.wait()
+                    with JOBS_LOCK:
+                        PROCS.pop(job_id, None)
+                if CANCELED.get(job_id):
+                    raise Canceled()
+                if proc.returncode:
+                    errors.seek(0)
+                    raise RuntimeError(f"ffmpeg: {errors.read().strip()[-300:]}")
+
+        ext = os.path.splitext(path)[1].lower()
+        for encoder in encoders():
+            try:
+                return remux(os.path.abspath(path), "-map", "0:v:0", "-map", "0:a?", "-vf", "subtitles=s.srt",
+                             "-pix_fmt", "yuv420p", "-c:v", *encoder, "-c:a", "copy", "-metadata:s:v:0", f"handler_name={BURNT}",
+                             *(() if ext == ".mkv" else ("-movflags", "+faststart")),
+                             ext=None if ext in (".mp4", ".mkv", ".mov", ".m4v") else ".mp4", run=run)
+            except RuntimeError as exc:   # too large for the chip, say
+                if encoder == encoders()[-1]:
+                    raise
+                log(encoder[0], "failed:", exc, level="WARN")
+
+
+def write_subtitle(path, sub):
+    with open(f"{os.path.splitext(path)[0]}.{sub['lang']}.srt", "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(sub["text"])
+
+
+def add_subtitle(path, sub, keep_file, mkv=False, keep=False):
+    """Put it into the finished video, and next to it if asked. -> its path
+
+    As a track that can be turned off. In an MKV most players show it by
+    themselves; in an MP4 many (VLC) ignore the mark that asks for that.
+    """
     root, ext = os.path.splitext(path)
+    if mkv:
+        ext = ".mkv"
     codec = SUBTITLE_CODECS.get(ext.lower())
     if keep_file or not codec:
-        with open(f"{root}.{sub['lang']}.srt", "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(sub["text"])
+        write_subtitle(path, sub)
     if not codec:
-        return
+        return path
     code = yt_dlp.utils.ISO639Utils.short2long(base_language(sub["lang"])) or base_language(sub["lang"])
     with tempfile.TemporaryDirectory(prefix="vidgrab-") as tmp:
         srt = os.path.join(tmp, "s.srt")
         with open(srt, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(sub["text"])
         # -0:s: when it is done again, the old ones go.
-        remux(path, "-i", srt, "-map", "0", "-map", "-0:s", "-map", "1:0", "-dn", "-ignore_unknown",
-              "-c", "copy", "-c:s", codec, "-metadata:s:s:0", f"language={code}", "-disposition:s:0", "default")
+        return remux(path, "-i", srt, "-map", "0", "-map", "-0:s", "-map", "1:0", "-dn", "-ignore_unknown",
+              "-c", "copy", "-c:s", codec, "-metadata:s:s:0", f"language={code}", "-disposition:s:0", "default", ext=ext, keep=keep)
 
 
 # ---------------------------------------------------------------------------
@@ -784,7 +903,7 @@ def already_there(outdir, video_id, mode):
     """The finished file of this video, whatever number the list gave it then."""
     if not video_id:
         return None
-    end = f"[{short_id(video_id)}].{'mp3' if mode == 'mp3' else 'mp4'}"
+    end = tuple(f"[{short_id(video_id)}].{ext}" for ext in (("mp3",) if mode == "mp3" else ("mp4", "mkv")))
     with os.scandir(outdir) as files:
         return next((f.path for f in files if f.name.endswith(end) and f.stat().st_size), None)
 
@@ -836,6 +955,36 @@ class SkipCounter:
 
     def error(self, message):
         self.count("error", message)
+
+
+def patience(skips, check, tell=lambda seconds: None):
+    """Options for asking again after a pause.
+
+    A busy server refuses for a few seconds. yt-dlp's ten attempts are over in
+    one, and then the piece is missing. tell: hears how long it will still be,
+    because a bar that stands still looks broken.
+    """
+    def pause(longest):
+        def wait(n):
+            # Not when pieces are missing all over: that server means it.
+            until = time.time() + (min(longest, 0.5 * 2 ** n) if skips.skipped < 5 else 0)
+            told = None
+            while (left := until - time.time()) > 0:
+                check()
+                if longest > 1 and math.ceil(left) != told:
+                    told = math.ceil(left)
+                    tell(told)
+                time.sleep(0.1)
+            return 0
+        return wait
+    # file_access: a virus scanner may hold a new file for a second or two.
+    return {"fragment_retries": 10,
+            "retry_sleep_functions": {"fragment": pause(15), "http": pause(2), "file_access": pause(1)}}
+
+
+class AlreadyRunning(RuntimeError):
+    def __init__(self):
+        super().__init__("This video is being downloaded already. Wait for that one to finish.")
 
 
 class NoPicture(RuntimeError):
@@ -1026,6 +1175,7 @@ def clean_error(text):
 # ---------------------------------------------------------------------------
 
 ACTIVE = set()         # jobIds with a running thread
+WRITING = {}           # output path, without its ending -> the job that writes it
 CANCELED = {}          # jobId -> "cancel" | "pause"
 PROCS = {}             # jobId -> Popen (subprocess mode)
 JOBS_LOCK = threading.Lock()
@@ -1084,13 +1234,16 @@ def _stage_percent(stage, pct):
 def _stage_for(info, mode):
     if mode == "mp3":
         return "audio"
-    vcodec = info.get("vcodec")
-    acodec = info.get("acodec")
-    if vcodec in (None, "none", "NA", ""):
+    # "none": there is no such track. Nothing or "NA": the site does not say.
+    vcodec, acodec = info.get("vcodec"), info.get("acodec")
+    unknown = (None, "NA", "")
+    if vcodec == "none":
         return "audio"
-    if acodec not in (None, "none", "NA", ""):
-        return "single"
-    return "video"
+    if acodec == "none":
+        return "video"
+    if vcodec in unknown:
+        return "single" if acodec in unknown else "audio"
+    return "video" if acodec in unknown else "single"
 
 
 def expected_size(info):
@@ -1101,10 +1254,11 @@ def expected_size(info):
 
 
 def tracks_in(path):
-    """{"video": seconds, "audio": seconds}, or {} when ffprobe cannot tell."""
+    """{"video": seconds, "audio": seconds}, or {} when ffprobe cannot tell.
+    A track without a length of its own gets that of the file."""
     if not FFPROBE_BIN or not path or not os.path.exists(path):
         return {}
-    proc = subprocess.run([FFPROBE_BIN, "-v", "error", "-show_entries", "stream=codec_type:format=duration",
+    proc = subprocess.run([FFPROBE_BIN, "-v", "error", "-show_entries", "stream=codec_type,duration:format=duration",
                            "-of", "json", path], stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     try:
@@ -1112,7 +1266,7 @@ def tracks_in(path):
         seconds = float(found.get("format", {}).get("duration") or 0)
     except ValueError:
         return {}
-    return {s.get("codec_type"): seconds for s in found.get("streams") or [] if s.get("codec_type") in ("video", "audio")}
+    return {s.get("codec_type"): float(s.get("duration") or seconds) for s in found.get("streams") or [] if s.get("codec_type") in ("video", "audio")}
 
 
 def find_sound(path, cand, info, cookies, others, hook):
@@ -1141,6 +1295,7 @@ def find_sound(path, cand, info, cookies, others, hook):
                 opts = {**common_opts(tmp), **session_opts(src, cookies), "progress_hooks": [hook],
                         "outtmpl": os.path.join(tmp.replace("%", "%%"), f"{name}.%(ext)s"), "format": "ba/b", **more}
                 skips = opts["logger"] = SkipCounter(opts["logger"])
+                opts.update(patience(skips, lambda: hook({})))
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     add_cookies(ydl, cookies)
                     ydl.extract_info(src["url"], force_generic_extractor=True)
@@ -1172,10 +1327,48 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
     url = cand["url"]
     extra = {} if extra is None else extra   # the caller reads "note" from it
     wants_subs = extra.get("subs") if mode != "mp3" else None
+    subs_as = extra.get("subs_as")
     # base: bytes of the streams already finished, so that video + audio count
     # as one download.
     state = {"file": None, "title": None, "last": 0.0, "stage": "video",
-             "base": 0, "expected": 0, "single": False, "pieces": 0, "aside": False}
+             "base": 0, "expected": 0, "single": False, "pieces": 0, "aside": False,
+             "plan": {}, "part": 0.0, "shown": 0.0, "done": None, "total": None}
+
+    def show(stage, part=0.0, **kw):
+        """part: how much of this step is done, 0 to 1"""
+        plan = state["plan"]   # step -> its share of the bar, in order
+        if stage not in plan:   # nobody knew that it would be needed
+            steps = list(plan.items())
+            at = list(plan).index(state["stage"]) + 1 if state["stage"] in plan else 0
+            plan = state["plan"] = dict([*steps[:at], (stage, 3), *steps[at:]])
+        steps = list(plan)
+        at = steps.index(stage)
+        # Never backwards: a stream's size is only guessed until its end.
+        state["part"] = max(state["part"], part) if stage == state["stage"] else part
+        state["stage"] = stage
+        percent = (sum(plan[s] for s in steps[:at]) + plan[stage] * min(1, state["part"])) / sum(plan.values()) * 99
+        state["shown"] = max(state["shown"], percent)
+        emit(job_id, "progress", percent=round(state["shown"], 1), title=state["title"],
+             stage=stage, steps=steps, step=at, part=round(min(1, state["part"]) * 100, 1), **kw)
+
+    def make_plan(info, has_sub):
+        """The steps ahead, with about how long each takes"""
+        if mode == "mp3":
+            return {"audio": 90, "converting": 10}
+        pair = info.get("requested_formats") or []
+        if len(pair) == 2:
+            sizes = [f.get("filesize") or f.get("filesize_approx") or 0 for f in pair]
+            sound = min(50, max(5, 97 * sizes[1] / sum(sizes))) if all(sizes) else 12
+            plan = {"video": 97 - sound, "audio": sound, "merging": 2}
+        else:
+            plan = {"single": 97}
+        if has_sub and subs_as == "burn":
+            plan["burning"] = 65
+        elif has_sub:
+            plan["subtitles"] = 1
+        elif subs_as == "mkv":
+            plan["mkv"] = 1
+        return plan
 
     def check_cancel():
         if CANCELED.get(job_id):
@@ -1196,20 +1389,22 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
         info = d.get("info_dict") or {}
         # One file and nothing to merge: a plain link reports no codecs at all.
         stage = "single" if state["single"] and mode != "mp3" else _stage_for(info, mode)
-        state["stage"] = stage
+        if stage == "single" and not state["single"]:
+            stage = "video"   # of a pair, the first
 
         total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
         done = d.get("downloaded_bytes") or 0
-        pct = (done / total * 100) if total else 0.0
+        part = done / total if total else 0.0
+        if d.get("fragment_count") and not d.get("total_bytes"):
+            part = (d.get("fragment_index") or 0) / d["fragment_count"]
         all_done = state["base"] + done
         all_total = max(state["expected"], state["base"] + total) if total else state["expected"]
-        if state["expected"]:
-            overall = min(1, all_done / all_total) * (90 if mode == "mp3" else 97)
-        else:
-            overall = pct * 0.9 if mode == "mp3" else _stage_percent(stage, pct)
+        state["done"], state["total"] = all_done, all_total or None
+        if stage == state["stage"]:
+            state["part"] = max(state["part"], part)
 
         now = time.time()
-        if now - state["last"] < 0.25 and pct < 100:
+        if now - state["last"] < 0.25 and part < 1 and stage == state["stage"]:
             return
         state["last"] = now
 
@@ -1217,10 +1412,7 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
         eta = d.get("eta")
         if speed and state["expected"]:
             eta = max(0, all_total - all_done) / speed
-        emit(job_id, "progress",
-             percent=round(overall, 1),
-             stage=stage,
-             title=state["title"],
+        show(stage, part,
              speed=(f"{speed / 1024 / 1024:.1f} MB/s" if speed else None),
              bps=speed, done=all_done, total=all_total or None, eta=eta)
 
@@ -1230,12 +1422,9 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
         if d.get("status") != "started":
             return
         if "extractaudio" in name:
-            state["stage"] = "converting"
-        elif "merger" in name or "remux" in name or "videoconvert" in name:
-            state["stage"] = "merging"
-        else:
-            return
-        emit(job_id, "progress", percent=97.0, stage=state["stage"], title=state["title"])
+            show("converting")
+        elif "merger" in name:
+            show("merging")
 
     def post_hook(path):
         state["file"] = path
@@ -1253,6 +1442,8 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
     })
     opts.update(session_opts(cand, cookies))
     skips = opts["logger"] = SkipCounter(opts["logger"])
+    opts.update(patience(skips, check_cancel, lambda seconds: show(
+        state["stage"], state["part"], wait=seconds, done=state["done"], total=state["total"]) if state["plan"] else None))
     if extra.get("item"):
         opts.update(noplaylist=False, playlist_items=str(extra["item"]))
     if wants_subs:
@@ -1280,12 +1471,17 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
         formats = info.get("formats") or []
         log("tracks:", sum(f.get("vcodec") != "none" for f in formats), "video,",
             sum(f.get("vcodec") == "none" for f in formats), "sound only,", len(info.get("subtitles") or {}), "subtitles,",
-            len((cand.get("played") or {}).get("tracks") or []), "from the player", level="DEBUG")
+            len((cand.get("played") or {}).get("tracks") or []), "from the player; it also loaded",
+            (cand.get("played") or {}).get("other") or "nothing unknown", level="DEBUG")
         if cand["stream"]:   # its own id is something like "playlist" or "chunk"
             info["id"] = hashlib.sha1(url.encode("utf-8")).hexdigest()[:8]
         info["id"] = short_id(info.get("id"))
         info["title"] = clean_title(info)
         state["title"] = title_hint or info.get("title")
+        target = f"{os.path.splitext(ydl.prepare_filename(info))[0]}|{mode}".lower()
+        with JOBS_LOCK:   # two at once would write over each other's pieces
+            if WRITING.setdefault(target, job_id) != job_id:
+                raise AlreadyRunning()
         state["expected"] = expected_size(info)
         state["single"] = not info.get("requested_formats")
         emit(job_id, "progress", percent=0.0, stage="starting", title=state["title"],
@@ -1308,6 +1504,10 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
             for key in ("subtitles", "automatic_captions", "requested_subtitles"):
                 info.pop(key, None)
 
+        if mode != "mp3" and subs_as == "mkv":
+            ydl.params["final_ext"] = "mkv"   # so that a finished one is recognized
+        state["plan"] = make_plan(info, bool(sub))
+        state["stage"] = next(iter(state["plan"]))
         result = ydl.process_ie_result(info, download=True)
 
     path = state["file"]
@@ -1317,13 +1517,18 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
             path = reqs[0]["filepath"]
     except Exception:
         pass
-    # One lost piece is a hiccup in the picture; more is a different video.
-    if skips.skipped > max(1, state["pieces"] * 0.02):
+    # One lost piece is a hiccup in the picture; more is a different video. In a
+    # separate sound track it is worse: all that follows comes too early.
+    tracks = tracks_in(path) if skips.skipped else {}
+    if skips.skipped > max(1, state["pieces"] * 0.02) or (
+            len(tracks) == 2 and abs(tracks["video"] - tracks["audio"]) > 2):
         if path and os.path.exists(path):
             os.remove(path)
         raise Incomplete(skips.skipped, state["pieces"])
+    if skips.skipped:
+        extra["note"] = "A few seconds are missing: the site did not send them."
     if mode != "mp3" and (cand["stream"] or guessed(info)) and set(tracks_in(path)) == {"video"}:
-        emit(job_id, "progress", percent=97.0, stage="sound", title=state["title"])
+        show("sound")
         try:
             if not find_sound(path, cand, info, cookies, others, lambda d: check_cancel()):
                 extra["note"] = "No sound was found for this video."
@@ -1333,11 +1538,39 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
             extra["note"] = failed("sound failed", exc, f"Saved without sound: {clean_error(str(exc)) or type(exc).__name__}")
     if sub and path and os.path.exists(path):
         check_cancel()
-        emit(job_id, "progress", percent=98.0, stage="subtitles", title=state["title"])
+        if subs_as != "burn":
+            show("subtitles")
         try:
-            add_subtitle(path, sub, extra.get("srt"))
+            if is_burnt(path):
+                extra["note"] = "It was in the folder already, with hardcoded subtitles."
+            elif subs_as == "burn":
+                try:
+                    show("burning")
+                    new = burn_subtitle(job_id, path, sub, lambda part, left: show("burning", part, eta=left))
+                    if extra.get("srt"):
+                        write_subtitle(new, sub)
+                    path = new
+                except Canceled:
+                    if CANCELED.get(job_id) == "cancel" and state["base"]:   # downloaded just now
+                        os.remove(path)
+                    raise
+                except Exception as exc:  # noqa: BLE001 - as a track, then
+                    path = add_subtitle(path, sub, extra.get("srt"))
+                    extra["note"] = failed("burning failed", exc, "The subtitles could not be hardcoded. "
+                                           "Turn them on in your player.")
+            else:
+                path = add_subtitle(path, sub, extra.get("srt"), subs_as == "mkv", keep=not state["base"])
+        except Canceled:
+            raise
         except Exception as exc:  # noqa: BLE001
             extra["note"] = failed("subtitles failed", exc, f"Saved without subtitles: {exc}")
+    if mode != "mp3" and subs_as == "mkv" and path and os.path.exists(path) and not path.lower().endswith(".mkv"):
+        check_cancel()
+        show("mkv")
+        try:
+            path = remux(path, "-map", "0", "-dn", "-ignore_unknown", "-c", "copy", "-c:s", "srt", ext=".mkv", keep=not state["base"])
+        except Exception as exc:  # noqa: BLE001 - it plays as it is
+            extra["note"] = failed("mkv failed", exc, "It could not be turned into an MKV, so it was saved as it came.")
     return path, state["title"]
 
 
@@ -1485,6 +1718,8 @@ def run_download(job_id, url, mode, quality, outdir, referer=None, cookies=None,
 
     def give_up(exc):
         # A transfer that broke off halfway is worth resuming, not replacing.
+        if isinstance(exc, AlreadyRunning):
+            return True
         broken_off = seen["bytes"] and not isinstance(exc, NoPicture) and "Postprocessing" not in str(exc)
         return bool(CANCELED.get(job_id) or broken_off)
 
@@ -1527,6 +1762,8 @@ def run_download(job_id, url, mode, quality, outdir, referer=None, cookies=None,
     with JOBS_LOCK:
         CANCELED.pop(job_id, None)
         ACTIVE.discard(job_id)
+        for target in [t for t, owner in WRITING.items() if owner == job_id]:
+            del WRITING[target]
         PROCS.pop(job_id, None)
     if event == "done":
         log("saved,", details["total"], "bytes")
@@ -1655,7 +1892,8 @@ def played_of(played):
                        "ext": t.get("ext") if t.get("ext") in SUBTITLE_TYPES else "vtt",
                        "kind": "manifest" if t.get("kind") == "manifest" else None, "lang": lang,
                        "name": str(t.get("name") or "")[:80] or None, "referer": web(t.get("referer")), "loaded": bool(t.get("loaded"))})
-    return {"heard": [u for u in (played.get("heard") or [])[:40] if web(u)], "tracks": tracks}
+    other = re.sub(r"[^\w/ .:,+-]", "", str(played.get("other") or ""))[:200]
+    return {"other": other, "heard": [u for u in (played.get("heard") or [])[:40] if web(u)], "tracks": tracks}
 
 
 def handle(msg):
@@ -1690,6 +1928,7 @@ def handle(msg):
             extra = {
                 "subs": msg["subs"] if re.fullmatch(r"(auto:)?[\w-]{1,30}", str(msg.get("subs") or "")) else None,
                 "srt": bool(msg.get("srt")),
+                "subs_as": msg["subsAs"] if msg.get("subsAs") in ("mkv", "burn") else "track",
                 "number": msg["number"] if re.fullmatch(r"\d{1,5}", str(msg.get("number") or "")) else None,
                 "item": int(msg["item"]) if msg.get("item") else None,
                 "known": msg.get("known") if isinstance(msg.get("known"), str) else None,

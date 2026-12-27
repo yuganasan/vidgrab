@@ -66,6 +66,19 @@ input[type="checkbox"].switch:checked::after { transform: translateX(16px); back
 /* ---- progress ---- */
 .bar { height: 4px; border-radius: 2px; background: var(--raised); overflow: hidden; }
 .bar i { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--accent); }
+/* Something is going on, also while the number stands still. */
+.bar.now, .bar .now b { position: relative; }
+.bar.now::after, .bar .now b::after {
+  content: ""; position: absolute; inset: 0; width: 40%; animation: going 1.6s linear infinite;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .45), transparent);
+}
+@keyframes going { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+.bar.steps { display: flex; gap: 5px; height: auto; overflow: visible; background: none; border-radius: 0; }
+.steps > span { flex: 1; min-width: 0; }
+.steps b { display: block; height: 4px; border-radius: 2px; background: var(--raised); overflow: hidden; }
+.steps em { display: block; margin-top: 3px; font-style: normal; font-size: 11.5px; line-height: 1.35; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.steps .now em, .steps .here em { color: var(--text); font-weight: 500; }
+.steps .past em::before { content: "✓ "; color: var(--good); }
 .is-paused > .bar i, .is-paused .bar i { background: var(--warn); }
 
 /* ---- an update on offer ---- */
@@ -78,4 +91,4 @@ input[type="checkbox"].switch:checked::after { transform: translateX(16px); back
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--edge); border: 3px solid transparent; background-clip: padding-box; border-radius: 5px; }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } .bar.now::after, .bar .now b::after { animation: none; content: none; } }

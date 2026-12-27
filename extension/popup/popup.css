@@ -38,8 +38,9 @@ h1 { font-size: 13.5px; line-height: 1.35; display: -webkit-box; -webkit-line-cl
 .opt b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .opt span { font-size: 11.5px; color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .opt span:empty { display: none; }
-#subs-field { display: flex; align-items: center; gap: 12px; }
-#subs-field select { flex: 1; }
+.field { display: flex; align-items: center; gap: 12px; }
+.field span { width: 58px; }
+.field select { flex: 1; }
 #go { min-height: 40px; font-size: 14px; position: sticky; bottom: 0; }
 #go-list { min-height: 36px; }
 

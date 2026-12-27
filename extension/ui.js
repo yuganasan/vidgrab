@@ -48,17 +48,55 @@ const plainError = (j) => (j.error || "Failed").replace(/ \(VG-\w+\)$/, "").repl
 function stageWord(j) {
   if (j.waiting) return "Waiting";
   return {
-    starting: "Reading the page", merging: "Joining video and audio", converting: "Converting to MP3",
-    subtitles: "Adding subtitles", sound: "Adding the sound", updating: "Updating yt-dlp", pausing: "Pausing", canceling: "Canceling",
+    starting: "Reading the page", merging: "Joining picture and sound", converting: "Converting to MP3",
+    subtitles: "Adding the subtitles", mkv: "Making the MKV file", sound: "Adding the sound", updating: "Updating yt-dlp", pausing: "Pausing", canceling: "Canceling",
   }[j.stage] || "";
 }
 
-function progressLine(j) {
+// short: the popup is narrow
+function progressLine(j, short) {
   const word = stageWord(j);
   if (word) return word;
+  const percent = `${Math.round(j.percent || 0)}%`;
+  if (j.wait) return `${percent}  ·  The site is busy, going on in ${j.wait} s`;
+  const left = j.eta != null && `${fmtDuration(j.eta)} left`;
+  if (j.stage === "burning") return [percent, "Hardcoding the subtitles", left].filter(Boolean).join("  ·  ");
+  const what = stepsOf(j) && { video: "Downloading the picture", audio: "Downloading the sound" }[j.stage];
   const size = j.total ? `${fmtBytes(j.done) || "0 B"} of ${fmtBytes(j.total)}` : fmtBytes(j.done);
-  return [`${Math.round(j.percent || 0)}%`, size, j.bps && `${fmtBytes(j.bps)}/s`, j.eta != null && `${fmtDuration(j.eta)} left`]
-    .filter(Boolean).join("  ·  ");
+  return [percent, what, !(what && short) && size, j.bps && `${fmtBytes(j.bps)}/s`,
+    left && (j.steps || []).includes("burning") ? `${left}, then the subtitles` : left].filter(Boolean).join("  ·  ");
+}
+
+/* ---- the bar: one piece for each step ---- */
+
+const STEPS = {
+  video: "Picture", audio: "Sound", single: "Video", merging: "Joining", converting: "Converting",
+  sound: "Sound", subtitles: "Subtitles", mkv: "MKV", burning: "Subtitles",
+};
+const stepsOf = (j) => (Array.isArray(j.steps) && j.steps.length > 1 && (isActive(j) || j.status === "paused") ? j.steps : null);
+
+function paintBar(bar, j) {
+  const steps = stepsOf(j), key = steps ? steps.join() : "whole";
+  if (bar.dataset.for !== key) {
+    bar.dataset.for = key;
+    bar.classList.toggle("steps", !!steps);
+    bar.replaceChildren(...(steps || [null]).map((name) => {
+      const fill = document.createElement("i");
+      if (!steps) return fill;
+      const step = document.createElement("span"), track = document.createElement("b"), label = document.createElement("em");
+      track.append(fill);
+      label.textContent = STEPS[name] || name;
+      step.append(track, label);
+      return step;
+    }));
+  }
+  const running = isActive(j) && !j.waiting;
+  bar.classList.toggle("now", running && !steps);
+  if (!steps) { bar.firstElementChild.style.width = `${Math.min(100, j.percent || 0)}%`; return; }
+  [...bar.children].forEach((step, i) => {
+    step.className = i < j.step ? "past" : i === j.step ? (running ? "now" : "here") : "";
+    step.querySelector("i").style.width = `${i < j.step ? 100 : i === j.step ? Math.min(100, j.part || 0) : 0}%`;
+  });
 }
 
 /* ---- updates ---- */

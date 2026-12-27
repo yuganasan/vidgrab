@@ -23,7 +23,8 @@ const groupOf = (j) => isActive(j) || j.status === "paused" ? "active" : { done:
 function formatOf(j) {
   if (j.mode === "mp3") return `MP3 ${j.quality} kbps`;
   const h = j.height || (j.quality === "best" ? null : j.quality);
-  return h ? `MP4 ${h}p` : "MP4";
+  const kind = (j.file ? /\.mkv$/i.test(j.file) : j.subsAs === "mkv") ? "MKV" : "MP4";
+  return h ? `${kind} ${h}p` : kind;
 }
 
 function fmtWhen(ms) {
@@ -66,7 +67,7 @@ const ACTIONS = {
 // The first one is written out, the others are icons.
 function actionsFor(j) {
   if (["pausing", "canceling"].includes(j.stage) && isActive(j)) return [];
-  if (isActive(j)) return ["merging", "converting", "subtitles", "sound"].includes(j.stage) ? ["cancel"] : ["pause", "cancel"];
+  if (isActive(j)) return ["merging", "converting", "subtitles", "burning", "sound", "mkv"].includes(j.stage) ? ["cancel"] : ["pause", "cancel"];
   if (j.status === "paused") return ["resume", "cancel"];
   if (j.status === "done") return j.file ? ["open", "folder", "remove"] : ["remove"];
   return ["retry", "remove"];
@@ -129,7 +130,7 @@ function paint(j) {
   q(".name").title = nameOf(j);
   setText(q(".line"), lineOf(j));
   q(".info > .bar").hidden = !(isActive(j) && !j.waiting) && j.status !== "paused";
-  q(".info > .bar i").style.width = `${Math.min(100, j.percent || 0)}%`;
+  paintBar(q(".info > .bar"), j);
 
   const pic = q(".pic");
   if (pic.dataset.for !== `${j.mode} ${j.thumbnail}`) {

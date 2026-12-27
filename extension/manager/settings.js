@@ -17,6 +17,7 @@ function fillForm() {
   $("s-bitrate").value = String(settings.defaultAudioBitrate ?? 192);
   if (document.activeElement !== $("s-dir")) $("s-dir").value = settings.downloadDir || "";
   fillSubs($("s-subs"), preferredSubs(settings.subtitles), settings.subtitles);
+  $("s-type").value = settings.subtitlesAs || "track";
   $("s-subs").prepend(new Option("As in the player", "page"));
   if (!settings.subtitles || settings.subtitles === "page") $("s-subs").value = "page";
   $("s-opacity").value = String(Math.round((settings.overlayOpacity ?? 0.45) * 100));
@@ -24,6 +25,13 @@ function fillForm() {
   $("pos-reset").disabled = !settings.pillPos;
   setText($("pos-msg"), settings.pillPos ? "You moved it. Reset puts it back near the top right corner." : "Press and hold the button on a video to drag it somewhere else.");
 }
+
+// Also what is picked in a menu or the popup while this page is open.
+api.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.settings || !changes.settings.newValue) return;
+  settings = { ...settings, ...changes.settings.newValue };
+  fillForm();
+});
 
 function showOpacity() {
   setText($("s-opacity-val"), `${$("s-opacity").value}%`);
@@ -34,6 +42,7 @@ for (const [id, key] of Object.entries(SWITCHES)) $(id).addEventListener("change
 $("s-quality").addEventListener("change", () => save({ defaultVideoQuality: $("s-quality").value === "best" ? "best" : Number($("s-quality").value) }));
 $("s-bitrate").addEventListener("change", () => save({ defaultAudioBitrate: Number($("s-bitrate").value) }));
 $("s-subs").addEventListener("change", () => save({ subtitles: $("s-subs").value }));
+$("s-type").addEventListener("change", () => save({ subtitlesAs: $("s-type").value }));
 $("s-dir").addEventListener("change", () => save({ downloadDir: $("s-dir").value.trim() }));
 $("s-opacity").addEventListener("input", showOpacity);
 $("s-opacity").addEventListener("change", () => save({ overlayOpacity: Number($("s-opacity").value) / 100 }));

@@ -46,7 +46,7 @@ function refresh() {
   $("count").textContent = `${n} of ${usable().length} selected`;
   $("go").disabled = !n;
   $("go").textContent = n === 1 ? "Download 1 video" : `Download ${n} videos`;
-  $("subs-field").hidden = $("format").value.startsWith("mp3");
+  $("type-field").hidden = $("subs-field").hidden = $("format").value.startsWith("mp3");
 }
 
 $("all").addEventListener("change", () => {
@@ -76,7 +76,7 @@ $("go").addEventListener("click", async () => {
   const res = await send({
     type: "vg:downloadList", title: list.title, total: list.entries.length, incognito: list.incognito,
     entries: picked().map(({ url, item, id, title, thumbnail, index }) => ({ url, item, id, title, thumbnail, index })),
-    mode, quality: quality === "best" ? quality : Number(quality), subs: $("subs").value, outdir,
+    mode, quality: quality === "best" ? quality : Number(quality), subs: $("subs").value, subsAs: $("type").value, outdir,
   });
   if (res && res.ok) { window.close(); return; }
   $("error").textContent = (res && res.error) || "Could not start.";
@@ -112,6 +112,7 @@ $("go").addEventListener("click", async () => {
     list.more && `only the first ${list.entries.length} are shown`].filter(Boolean).join(", ");
   $("dir").textContent = settings.downloadDir || (status.caps && status.caps.defaultDir) || "Downloads\\VidGrab";
   $("format").value = `mp4:${settings.defaultVideoQuality ?? "best"}`;
+  $("type").value = settings.subtitlesAs || "track";
   fillSubs($("subs"), preferredSubs(settings.subtitles), settings.subtitles);
   $("tools").hidden = $("foot").hidden = false;
   refresh();

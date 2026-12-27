@@ -28,6 +28,8 @@ const DEFAULT_SETTINGS = {
   openManagerOnStart: false,
   subtitles: null,             // null or "page": those the player shows. "off", or a language:
                                // "tr", "auto:tr" (automatic ones will do)
+  subtitlesAs: "track",        // the video file. "track": MP4, "mkv": MKV, "burn": MP4 with the
+                               // subtitles in the picture
   subtitleFiles: false,        // also save them as .srt next to the video
   autoUpdate: false,           // false: ask before installing anything
   lastPickedDir: "",           // where the one-off folder dialog starts
@@ -271,6 +273,10 @@ function onHostMessage(msg) {
       job.done = msg.done ?? job.done;
       job.total = msg.total ?? job.total;
       job.stage = msg.stage || job.stage;
+      job.steps = msg.steps ?? job.steps;
+      job.step = msg.step ?? job.step;
+      job.part = msg.part ?? job.part;
+      job.wait = msg.wait ?? null;
       job.thumbnail = msg.thumbnail ?? job.thumbnail;
       job.height = msg.height ?? job.height;
       job.source = msg.source ?? job.source;
@@ -392,6 +398,7 @@ const MANIFEST_RE = /\.(m3u8|mpd)(\?|#|$)/i;
 const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mov|m4a|mp3|aac|ogg|opus|flac|wav)(\?|#|$)/i;
 const SUBS_RE = /\.(vtt|srt|ass|ssa)(\?|#|$)/i;
 const MAX_SUBS_PER_TAB = 25;   // a live caption stream is hundreds of little files
+const PLAIN_RE = /^\s*(text\/plain|text\/x-\S+|(application|binary)\/(octet-stream|x-subtitle|srt|x-ass))?\s*(;|$)/i;
 // HLS/DASH segments are noise - the manifest already describes them.
 const SEGMENT_RE = /\.(ts|m4s|cmfv|cmfa)(\?|#|$)|\/seg(ment)?[-_]?\d+|[?&]range=/i;
 // Some players fetch one file in pieces and name the piece in the address.
@@ -406,12 +413,15 @@ function isAd(url, page) {
   return AD_RE.test(url) || (GOOGLE_VIDEO_RE.test(url) && !GOOGLE_PAGE_RE.test(page || ""));
 }
 
-function classify(url, contentType, size) {
+function classify(url, contentType, size, type) {
   if (MANIFEST_RE.test(url)) return "manifest";
   if (/mpegurl|dash\+xml/i.test(contentType)) return "manifest";
   if (SUBS_RE.test(url) || /^(text\/vtt|application\/x-subrip|text\/x-ssa)/i.test(contentType)) return "subs";
   if (SEGMENT_RE.test(url) || /^(text\/html|video\/mp2t)/i.test(contentType)) return null;
   const isMediaType = /^(video|audio)\//i.test(contentType);
+  // Subtitles are often sent as "some file": looked into when it matters.
+  if (type === "xmlhttprequest" && PLAIN_RE.test(contentType) && !MEDIA_EXT_RE.test(url) &&
+      (size == null || (size > 100 && size < 3e6))) return "maybe";
   if (!isMediaType && !MEDIA_EXT_RE.test(url)) return null;
   // Ignore thumbnail-sized junk and tracking pixels dressed as media.
   if (size != null && size > 0 && size < 128 * 1024) return null;
@@ -447,9 +457,10 @@ function recordMedia(details) {
   const url = wholeFile(details.url);
   const piece = url !== details.url;
   if (piece || !Number.isFinite(size)) size = null;
-  const kind = classify(url, contentType, size);
+  const kind = classify(url, contentType, size, details.type);
   if (!kind) return;
-  if (kind === "subs" && [...(sniffed.get(details.tabId) || new Map()).values()].filter((m) => m.kind === "subs").length >= MAX_SUBS_PER_TAB) return;
+  if ((kind === "subs" || kind === "maybe") &&
+      [...(sniffed.get(details.tabId) || new Map()).values()].filter((m) => m.kind === kind).length >= MAX_SUBS_PER_TAB) return;
 
   let forTab = sniffed.get(details.tabId);
   if (!forTab) sniffed.set(details.tabId, forTab = new Map());
@@ -468,9 +479,11 @@ function recordMedia(details) {
   // A piece belongs to a player that fetches the sound separately.
   add({ url, kind, type: contentType.split(";")[0] || null, size, silent: piece });
 
-  while (forTab.size > MAX_SNIFFED_PER_TAB) {
+  const small = [...forTab.values()].filter((m) => m.kind === "subs" || m.kind === "maybe").length;
+  while (forTab.size - small > MAX_SNIFFED_PER_TAB) {
     // The oldest file goes. Manifests stay: the first is usually the master.
-    const old = [...forTab].find(([, m]) => m.kind !== "manifest") || [...forTab][MAX_SNIFFED_PER_TAB / 2];
+    const files = [...forTab].filter(([, m]) => m.kind !== "subs" && m.kind !== "maybe");
+    const old = files.find(([, m]) => m.kind !== "manifest") || files[MAX_SNIFFED_PER_TAB / 2];
     forTab.delete(old[0]);
   }
 }
@@ -512,15 +525,34 @@ api.tabs.onRemoved.addListener(sniffing((tabId) => forgetTab(tabId)));
  * quality and the sound; the playlists it names are single pieces of it, and a
  * page requests those too. */
 
+const SUBS_TEXT_RE = /^\uFEFF?\s*WEBVTT|^\uFEFF?\s*\[Script Info\]|^\s*\d\d:\d\d:\d\d[,.]\d{3} --> /m;
+
+// peek: only the beginning, and null unless that looks like subtitles.
+async function readBody(res, peek) {
+  if (!peek) return res.text();
+  const reader = res.body.getReader(), decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (value) text += decoder.decode(value, { stream: true });
+    if (text.length > 60 || done) {
+      if (!SUBS_TEXT_RE.test(text.slice(0, 2000))) { reader.cancel().catch(() => {}); return null; }
+      if (done) return text;
+    }
+  }
+}
+
 async function readText(url, m) {
+  const peek = !!m && m.kind === "maybe";
   try {
     const res = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(4000) });
     if (!res.ok) throw new Error(String(res.status));
-    return await res.text();
+    return await readBody(res, peek);
   } catch (e) {
     // Many servers only answer the page the player is on. So ask from there.
     if (!m || m.tabId == null || m.frameId == null) throw e;
-    const res = await api.tabs.sendMessage(m.tabId, { type: "vg:read", url }, { frameId: m.frameId });
+    const res = await api.tabs.sendMessage(m.tabId, { type: "vg:read", url, peek }, { frameId: m.frameId });
+    if (peek && res && res.text === null) return null;
     if (!res || typeof res.text !== "string") throw e;
     return res.text;
   }
@@ -532,6 +564,8 @@ const hlsDuration = (text) => (/#EXT-X-ENDLIST/.test(text)
 
 async function readManifest(m) {
   const text = await readText(m.url, m);
+  if (m.kind === "maybe" && text) m.kind = "subs";
+  if (m.kind === "maybe") return;
   if (m.kind === "subs") {
     // The pictures above a seek bar come as such a file too.
     m.cues = (text.match(/-->|^Dialogue:/gm) || []).length;
@@ -573,7 +607,7 @@ async function sniffedFor(tabId, at = {}) {
   await sniffReady;
   let list = [...(sniffed.get(tabId) || new Map()).values()];
   await Promise.all(list.filter((m) => m.kind === "manifest" && !m.ad).map(inspect));
-  list = list.filter((m) => m.kind !== "subs");
+  list = list.filter((m) => m.kind !== "subs" && m.kind !== "maybe");
 
   const parts = new Set(list.flatMap((m) => m.parts || []));
   list = list.filter((m) => !m.captions && !(parts.has(m.url) && !m.master));
@@ -619,7 +653,7 @@ async function sniffedFor(tabId, at = {}) {
 async function playedBy(tabId, at = {}) {
   await sniffReady;
   const all = [...(sniffed.get(tabId) || new Map()).values()].filter((m) => !m.ad && m.at >= (pageSince.get(tabId) || 0));
-  await Promise.all(all.filter((m) => m.kind === "manifest" || m.kind === "subs").map(inspect));
+  await Promise.all(all.filter((m) => ["manifest", "subs", "maybe"].includes(m.kind)).map(inspect));
   const parts = new Set(all.flatMap((m) => m.parts || []));
   const names = new Map(all.flatMap((m) => m.names || []).map((n) => [n.url, n]));
   const heard = all.filter((m) => m.kind === "manifest" && !m.master && !m.captions).map((m) => m.url);
@@ -661,7 +695,9 @@ async function playedBy(tabId, at = {}) {
                     lang: languageIn(t.lang) || languageIn(t.name), name: t.name || null, loaded: !!t.on });
     }
   }
-  return { heard, tracks: tracks.map(({ cues, on, at: _, ...t }) => t) };
+  // For the log only, should subtitles be missing again.
+  const other = [...new Set(all.filter((m) => m.kind === "maybe").map((m) => m.type || "no type"))].join(", ");
+  return { heard, other, tracks: tracks.map(({ cues, on, at: _, ...t }) => t) };
 }
 
 const fileName = (url) => { try { return decodeURIComponent(new URL(url).pathname.split("/").pop()).replace(/\.\w+$/, ""); } catch { return ""; } };
@@ -744,7 +780,8 @@ function jobView(job) {
     id: job.id, url: job.url, mode: job.mode, quality: job.quality,
     title: job.title, status: job.status, percent: job.percent,
     speed: job.speed, bps: job.bps, eta: job.eta, stage: job.stage,
-    done: job.done, total: job.total, height: job.height,
+    done: job.done, total: job.total, height: job.height, subsAs: job.subsAs,
+    steps: job.steps, step: job.step, part: job.part, wait: job.wait,
     waiting: !!job.waiting, note: job.note, list: job.list,
     thumbnail: job.thumbnail, referer: job.referer, outdir: job.outdir,
     file: job.file, error: job.error, source: job.source,
@@ -785,7 +822,7 @@ const jobsReady = api.storage.local.get("jobs").then(({ jobs: stored }) => {
       job.stopping = null;
       job.waiting = false;
     }
-    job.speed = job.bps = job.eta = null;
+    job.speed = job.bps = job.eta = job.wait = null;
     jobs.set(job.id, job);
   }
   updateBadge();
@@ -896,7 +933,7 @@ async function cmdProbe({ url, force, referer }, { page, pageTitle, streams, pla
   return { ok: true, info: res.info };
 }
 
-async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outdir, incognito, page, pageTitle, streams, played, stream, subs }) {
+async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outdir, incognito, page, pageTitle, streams, played, stream, subs, subsAs }) {
   const s = await getSettings();
   const jobId = `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const job = {
@@ -905,9 +942,13 @@ async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outd
     stage: "starting", file: null, error: null, startedAt: Date.now(),
     // Fixed now, so a resumed download goes back to the same folder.
     outdir: outdir || s.downloadDir || null,
-    subs: mode === "mp3" ? null : wantedSubs(subs === undefined ? s.subtitles : subs), srt: s.subtitleFiles === true,
+    subs: mode === "mp3" ? null : wantedSubs(subs === undefined ? s.subtitles : subs), subsAs: validType(subsAs) || s.subtitlesAs, srt: s.subtitleFiles === true,
     referer, titleHint, page, pageTitle, streams, played, stream, retried: false, stopping: null, temps: [], incognito: !!incognito,
   };
+  // Pressed twice: the one that is running is the answer.
+  const same = [...jobs.values()].find((j) => isActive(j) && !j.stopping && !j.list &&
+    ["url", "page", "mode", "quality", "outdir", "titleHint"].every((k) => (j[k] ?? null) === (job[k] ?? null)));
+  if (same) return { ok: true, jobId: same.id };
   jobs.set(jobId, job);
   broadcastJob(job);
   if (s.openManagerOnStart) openManager();
@@ -920,7 +961,7 @@ async function startJob(job) {
     await rpc("download", {
       jobId, url, mode, quality, private: job.incognito,
       outdir: job.outdir,
-      titleHint: job.titleHint || null, subs: job.subs || null, srt: !!job.srt,
+      titleHint: job.titleHint || null, subs: job.subs || null, subsAs: job.subsAs || "track", srt: !!job.srt,
       ...(job.list && {
         folder: job.list.folder, number: job.list.number, item: job.item, known: job.known,
         wait: job.list.pause ? 2 + Math.random() * 4 : 0,
@@ -1006,6 +1047,7 @@ async function cmdResume(jobId) {
 const LIST_PARALLEL = 2;
 const listPages = new Map();   // id in the window's address -> what it is to show
 
+const validType = (value) => (["track", "mkv", "burn"].includes(value) ? value : null);
 const validSubs = (value) => (/^(auto:)?[\w-]{1,30}$/.test(value || "") ? value : null);
 const wantedSubs = (value) => { const v = validSubs(value) || "page"; return v === "off" ? null : v; };
 const inList = (id) => [...jobs.values()].filter((j) => j.list && j.list.id === id);
@@ -1102,7 +1144,7 @@ async function cmdList(id) {
   return { ok: true, ...page, title: res.title, entries: res.entries, more: res.more };
 }
 
-async function cmdDownloadList({ title, entries, total, mode, quality, subs, outdir, incognito }) {
+async function cmdDownloadList({ title, entries, total, mode, quality, subs, outdir, incognito, subsAs }) {
   const s = await getSettings();
   const at = Date.now();
   const id = `l${at.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -1114,7 +1156,7 @@ async function cmdDownloadList({ title, entries, total, mode, quality, subs, out
       title: e.title, thumbnail: e.thumbnail || null, status: "queued", stage: "waiting", waiting: true,
       percent: 0, speed: null, eta: null, file: null, error: null,
       startedAt: at - i,   // newest first, so the first of the list ends up on top
-      outdir: outdir || s.downloadDir || null, subs: mode === "mp3" ? null : wantedSubs(subs || "off"), srt: s.subtitleFiles === true,
+      outdir: outdir || s.downloadDir || null, subs: mode === "mp3" ? null : wantedSubs(subs || "off"), subsAs: validType(subsAs) || s.subtitlesAs, srt: s.subtitleFiles === true,
       list: { id, title, at, folder: title, index: e.index, number: String(e.index).padStart(digits, "0"), size: entries.length, pause: i >= LIST_PARALLEL },
       retried: false, stopping: null, temps: [], incognito: !!incognito,
     });
@@ -1254,7 +1296,12 @@ function route(msg, sender) {
 
     case "vg:download":
       // What was picked in a menu is also what one click gives from then on.
-      if (msg.subs !== undefined && msg.keepSubs) setSettings({ subtitles: validSubs(msg.subs) });
+      if ((msg.subs !== undefined && msg.keepSubs) || validType(msg.subsAs)) {
+        setSettings({
+          ...(msg.subs !== undefined && msg.keepSubs && { subtitles: validSubs(msg.subs) }),
+          ...(validType(msg.subsAs) && { subtitlesAs: msg.subsAs }),
+        });
+      }
       return videoContext(msg, sender).then((ctx) => cmdDownload({
         url: msg.url,
         mode: msg.mode === "mp3" ? "mp3" : "mp4",
@@ -1264,7 +1311,7 @@ function route(msg, sender) {
         titleHint: ctx.picked ? ctx.pageTitle : null,
         stream: ctx.picked ? ctx.picked.kind : null,
         page: ctx.page, pageTitle: ctx.pageTitle, streams: ctx.streams, played: ctx.played,
-        outdir: msg.outdir, subs: msg.subs,
+        outdir: msg.outdir, subs: msg.subs, subsAs: msg.subsAs,
         incognito: sender.tab ? sender.tab.incognito : msg.incognito,
         tabId: ctx.tabId,
       }));

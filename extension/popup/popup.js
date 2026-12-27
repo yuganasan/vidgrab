@@ -1,7 +1,7 @@
 /* VidGrab - toolbar popup: pick a quality and download what is on this page */
 
 const els = Object.fromEntries(["setup", "setup-msg", "main", "thumb", "title", "sub", "pick", "mode-mp4", "mode-mp3",
-  "quality-list", "go", "go-label", "go-list", "jobs", "subs-field", "subs", "offer", "update", "version"]
+  "quality-list", "go", "go-label", "go-list", "jobs", "subs-field", "subs", "type-field", "type", "offer", "update", "version"]
   .map((id) => [id.replace(/-(.)/g, (_, c) => c.toUpperCase()), $(id)]));
 
 let settings = null;
@@ -11,6 +11,7 @@ let info = null;
 let sniffedMedia = null;   // set when the site has no yt-dlp extractor
 let mode = "mp4";
 let choice = "best";
+let typePicked = false;    // so is this
 let subsPicked = false;    // by hand; only then is it what every download gets
 
 async function boot() {
@@ -158,14 +159,16 @@ function renderList() {
     });
     return b;
   }));
+  els.typeField.hidden = mode !== "mp4";
   els.subsField.hidden = mode !== "mp4" || !info || !(info.subtitles || []).length;
   for (const m of ["mp4", "mp3"]) $(`mode-${m}`).setAttribute("aria-selected", String(mode === m));
   updateGoLabel();
 }
 
 function updateGoLabel() {
+  const kind = els.type.value === "mkv" ? "MKV" : "MP4";
   const what = mode === "mp3" ? `MP3, ${choice} kbps` : sniffedMedia ? "this one"
-    : choice === "best" ? "MP4, best quality" : `MP4, ${choice}p`;
+    : choice === "best" ? `${kind}, best quality` : `${kind}, ${choice}p`;
   setText(els.goLabel, `Download ${what}`);
 }
 
@@ -177,6 +180,7 @@ function setMode(next) {
 }
 
 els.subs.addEventListener("change", () => { subsPicked = true; });
+els.type.addEventListener("change", () => { typePicked = true; updateGoLabel(); });
 els.modeMp4.addEventListener("click", () => setMode("mp4"));
 els.modeMp3.addEventListener("click", () => setMode("mp3"));
 
@@ -198,6 +202,7 @@ els.go.addEventListener("click", async () => {
     type: "vg:download",
     url, mode, quality,
     ...(!els.subsField.hidden && { subs: els.subs.value, keepSubs: subsPicked }),
+    ...(mode === "mp4" && typePicked && { subsAs: els.type.value }),
     incognito: tab ? tab.incognito : false,
   });
   els.go.disabled = false;
@@ -233,10 +238,10 @@ function jobRow(j) {
   node.className = `job is-${j.status}`;
   setText(q(".jt"), nameOf(j));
   setText(q(".js"), j.status === "done" ? "Saved" : j.status === "paused" ? `Paused at ${Math.round(j.percent || 0)}%`
-    : j.status === "error" ? plainError(j) : progressLine(j));
+    : j.status === "error" ? plainError(j) : progressLine(j, true));
   node.title = j.error || j.title || "";
   q(".bar").hidden = !isActive(j) && j.status !== "paused";
-  q(".bar i").style.width = `${Math.min(100, j.percent || 0)}%`;
+  paintBar(q(".bar"), j);
   if (node.status !== j.status) {   // rebuilt only on a change, or a click could miss
     node.status = j.status;
     const act = (type) => () => send({ type, jobId: j.id });
