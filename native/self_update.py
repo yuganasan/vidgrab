@@ -35,6 +35,7 @@ HOME = os.path.dirname(HERE)
 LOCK = os.path.join(HERE, "updating")
 ADDONS = os.path.join(HERE, "addon")
 EXTENSION = "chrome-extension"
+TOOLS = os.path.join(HOME, "bin")   # only there when VidGrab-Setup.exe installed it
 MAX_SIZE = 20 * 1024 * 1024
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 _LOCK = threading.Lock()

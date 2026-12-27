@@ -2,6 +2,7 @@
 """Register (or remove) the VidGrab native messaging host for Firefox and Chrome.
 
     python install_host.py              install for the current user
+    python install_host.py --offline    the same, without looking for a newer yt-dlp
     python install_host.py --uninstall  remove it again
 
 Writes a launcher next to this file and a native-messaging manifest for each
@@ -11,11 +12,13 @@ rights.
 """
 
 import argparse
+import glob
 import json
 import os
 import shutil
 import sys
 
+import self_update
 import updates
 import vlog
 import ytdlp_update
@@ -63,16 +66,22 @@ def write_launcher():
         pyw = os.path.join(os.path.dirname(python), "pythonw.exe")
         if os.path.exists(pyw):
             python = pyw
+        # cmd reads this file in the console's code page. Paths relative to the file
+        # keep it plain ASCII, whatever letters the user name has.
+        clean = ""
+        if os.path.normcase(python).startswith(os.path.normcase(self_update.HOME) + os.sep):
+            python = "%~dp0" + os.path.relpath(python, HERE)
+            clean = 'set "PYTHONHOME="\r\nset "PYTHONPATH="\r\n'   # meant for another Python
         body = (
-            "@echo off\r\n"
-            f'"{python}" -u "{HOST_SCRIPT}" %*\r\n'
+            f"@echo off\r\n{clean}"
+            f'"{python}" -u "%~dp0{os.path.basename(HOST_SCRIPT)}" %*\r\n'
         )
     else:
         body = (
             "#!/bin/sh\n"
             f'exec "{python}" -u "{HOST_SCRIPT}" "$@"\n'
         )
-    with open(LAUNCHER, "w", newline="") as fh:
+    with open(LAUNCHER, "w", newline="", encoding="oem" if sys.platform == "win32" else "utf-8") as fh:
         fh.write(body)
     if sys.platform != "win32":
         os.chmod(LAUNCHER, 0o755)
@@ -124,8 +133,11 @@ def unregister():
         return gone
     import winreg
     gone = []
-    for name, _ in windows_keys():
+    for name, path in windows_keys():
         try:
+            # Another copy of VidGrab may have registered itself since.
+            if os.path.normcase(winreg.QueryValue(winreg.HKEY_CURRENT_USER, name)) != os.path.normcase(path):
+                continue
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, name)
             gone.append("HKCU\\" + name)
         except FileNotFoundError:
@@ -133,12 +145,13 @@ def unregister():
     return gone
 
 
-def check_deps():
+def check_deps(offline=False):
     problems = []
-
-    print("Fetching the latest yt-dlp...")
-    have = ytdlp_update.installed()
-    res = ytdlp_update.check(os.path.basename(have[0]) if have else None)
+    res = {"error": None}
+    if not offline:
+        print("Fetching the latest yt-dlp...")
+        have = ytdlp_update.installed()
+        res = ytdlp_update.check(os.path.basename(have[0]) if have else None)
 
     try:
         if ytdlp_update.installed():
@@ -158,7 +171,8 @@ def check_deps():
                 f"    {sys.executable} -m pip install -U yt-dlp"
             )
 
-    ffmpeg = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
+    ffmpeg = (shutil.which("ffmpeg", path=self_update.TOOLS) or shutil.which("ffmpeg")
+              or shutil.which("ffmpeg.exe"))
     if not ffmpeg:
         problems.append(
             "ffmpeg not found on PATH.  MP3 output and merged high-resolution\n"
@@ -170,7 +184,7 @@ def check_deps():
     return ytdlp, ffmpeg, problems
 
 
-def install():
+def install(offline=False):
     if not os.path.exists(HOST_SCRIPT):
         sys.exit(f"Cannot find {HOST_SCRIPT}")
 
@@ -178,7 +192,7 @@ def install():
     write_manifests(launcher)
     located = register()
 
-    ytdlp, ffmpeg, problems = check_deps()
+    ytdlp, ffmpeg, problems = check_deps(offline)
 
     print("VidGrab helper installed.")
     print(f"  python    {sys.version.split()[0]}  ({sys.executable})")
@@ -198,7 +212,8 @@ def install():
 
 def uninstall():
     removed = unregister()
-    for path in (MANIFEST_PATH, CHROME_MANIFEST_PATH, LAUNCHER, updates.STATE):
+    for path in (MANIFEST_PATH, CHROME_MANIFEST_PATH, LAUNCHER, updates.STATE,
+                 *glob.glob(os.path.join(glob.escape(HERE), "connected-*"))):
         if os.path.exists(path):
             os.remove(path)
             removed.append(path)
@@ -212,5 +227,6 @@ def uninstall():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Install the VidGrab native messaging host.")
     parser.add_argument("--uninstall", action="store_true", help="remove the host instead")
+    parser.add_argument("--offline", action="store_true", help="do not look for a newer yt-dlp")
     args = parser.parse_args()
-    uninstall() if args.uninstall else install()
+    uninstall() if args.uninstall else install(args.offline)

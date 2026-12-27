@@ -43,7 +43,8 @@ vidgrab/
     popup/              toolbar UI and settings
     manager/            the downloads window
   chrome/               what Chrome needs on top: MV3 manifest, compat.js, PNG icons
-  windows/              Setup.bat, the one-click setup in VidGrab-Chrome.zip
+  windows/              Setup.bat, the setup in VidGrab-Chrome.zip
+  setup/                VidGrab-Setup.exe: the window (C#) and what it runs
   native/
     vidgrab_host.py     the helper: native messaging <-> yt-dlp + ffmpeg
     install_host.py     registers the helper with the browsers
@@ -52,6 +53,7 @@ vidgrab/
     self_update.py        ... of VidGrab: checks the signature, tries it out, replaces files
     vlog.py             the log
   release.py            makes a signed release
+  build_setup.py        makes dist/VidGrab-Setup.exe from it, for the GitHub release
 ```
 
 The extension itself never touches the video streams. It talks over Firefox's
@@ -89,7 +91,25 @@ being downloaded from.
 
 ---
 
-## Install in Chrome, Edge or Brave (Windows)
+## Install on Windows
+
+Download **[VidGrab-Setup.exe](https://github.com/yuganasan/vidgrab/releases/latest/download/VidGrab-Setup.exe)**
+and run it. Python, ffmpeg, Node and yt-dlp are inside, so nothing else is needed, and it
+does not ask for administrator rights. It then shows how to add the extension to Chrome,
+Edge, Brave, Vivaldi or Zen, and says when the extension is connected. In Chrome that is
+three small steps, because Chrome does not let a program add an extension that is not in
+its store.
+
+Windows may say "Windows protected your PC", because the file is not signed with a paid
+certificate: *More info* > *Run anyway*. With Smart App Control on, Windows does not
+offer that; use the zip below instead.
+
+VidGrab goes to `%USERPROFILE%\VidGrab`. *VidGrab* in the Start menu shows the browser
+steps again, and Windows' list of installed apps removes it.
+
+---
+
+## Install in Chrome, Edge or Brave with the zip (Windows)
 
 1. Unzip `VidGrab-Chrome.zip` and run **`Setup.bat`**. It copies VidGrab to
    `%USERPROFILE%\VidGrab`, installs Python, ffmpeg and Deno with winget if they are
@@ -161,8 +181,9 @@ forward slashes. Do not use PowerShell's `Compress-Archive`: it writes backslash
 separators, which produces an XPI whose files the browser cannot find. Reinstalling
 over the old copy in *about:addons* is enough — no need to remove it first.
 
-Signing through addons.mozilla.org is not an option here — Mozilla's policies
-prohibit add-ons that download from YouTube, so this is a self-hosted tool by nature.
+The add-on is not signed by Mozilla, which is why Firefox release refuses it. Mozilla
+also signs add-ons that are not listed on addons.mozilla.org, but that has not been
+tried with VidGrab.
 
 ### Bot checks
 
@@ -360,6 +381,8 @@ building this is Blender's *Big Buck Bunny*, which is Creative Commons.
 
 ## Uninstall
 
+Installed with VidGrab-Setup.exe: Windows' *Settings > Apps* removes it. Otherwise:
+
 ```bash
 python native/install_host.py --uninstall
 ```
@@ -372,14 +395,18 @@ Then remove the add-on from `about:addons`, or VidGrab from `chrome://extensions
 
 VidGrab's own code is under the [MIT License](LICENSE).
 
-It contains no third-party code. These are separate programs that you install, or
-that the helper downloads from PyPI onto your computer, each under its own license:
+This repository contains no third-party code. These are separate programs that you
+install, that the helper downloads from PyPI onto your computer, or that
+VidGrab-Setup.exe brings along unchanged, each under its own license (the setup puts
+the texts into the `licenses` folder):
 
 | Program | License |
 | --- | --- |
 | yt-dlp | Unlicense |
 | curl_cffi | MIT |
 | mutagen | GPL-2.0-or-later |
-| ffmpeg | LGPL / GPL, depending on the build |
+| ffmpeg | LGPL / GPL, depending on the build (GPL-3.0 in the setup, [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) build) |
+| Python | PSF License |
+| Node.js | MIT |
 
 VidGrab is not affiliated with these projects or with any site or browser named here.

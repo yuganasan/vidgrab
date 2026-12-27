@@ -9,6 +9,10 @@ native/updates.json
 native/updating/
 native/addon/
 native/logs/
+native/connected-*
+
+# VidGrab-Setup.exe, made by build_setup.py. It goes to the GitHub release.
+dist/
 
 # yt-dlp, downloaded by the helper
 native/ytdlp/

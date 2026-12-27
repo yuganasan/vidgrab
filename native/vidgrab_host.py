@@ -57,7 +57,7 @@ import updates
 import vlog
 import ytdlp_update
 
-HOST_VERSION = "1.9.0"
+HOST_VERSION = "1.10.0"
 
 # ---------------------------------------------------------------------------
 # Wire
@@ -182,6 +182,10 @@ def refresh_path():
 
 if sys.platform == "win32":
     refresh_path()
+
+# VidGrab-Setup.exe brings its own ffmpeg and Node, next to this folder.
+if os.path.isdir(self_update.TOOLS):
+    os.environ["PATH"] = self_update.TOOLS + os.pathsep + os.environ.get("PATH", "")
 
 
 def which(name):
@@ -1477,6 +1481,12 @@ def download_lib(job_id, cand, mode, quality, outdir, temps, seen, cookies=None,
             info["id"] = hashlib.sha1(url.encode("utf-8")).hexdigest()[:8]
         info["id"] = short_id(info.get("id"))
         info["title"] = clean_title(info)
+        if mode == "mp3":
+            # The file that the sound is taken from is deleted afterwards. It must not
+            # have the name of a video that somebody saved from the same page.
+            for f in [info, *formats]:
+                if f.get("ext") in ("mp4", "mkv"):
+                    f["ext"] = "mka"
         state["title"] = title_hint or info.get("title")
         target = f"{os.path.splitext(ydl.prepare_filename(info))[0]}|{mode}".lower()
         with JOBS_LOCK:   # two at once would write over each other's pieces
@@ -1856,6 +1866,16 @@ def about():
     }
 
 
+def connected():
+    """Tell the setup, which is waiting for it, that the extension is there."""
+    kind = "chrome" if any(a.startswith("chrome-extension://") for a in sys.argv[1:]) else "firefox"
+    try:
+        with open(os.path.join(self_update.HERE, f"connected-{kind}"), "w", encoding="ascii") as fh:
+            fh.write(HOST_VERSION)
+    except OSError:
+        pass
+
+
 def summary():
     return (f"VidGrab helper {HOST_VERSION}, yt-dlp {ytdlp_version()}, ffmpeg {'yes' if FFMPEG_BIN else 'NO'}, "
             f"Python {sys.version.split()[0]}, {platform.platform()}")
@@ -1905,6 +1925,7 @@ def handle(msg):
     try:
         if command == "hello":
             send({"rpc": rpc, "ok": True, **about()})
+            connected()
 
         elif command == "probe":
             send({"rpc": rpc, "ok": True, "info": probe(**request_of(msg))})

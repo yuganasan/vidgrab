@@ -2,6 +2,13 @@
 
 The lines under a version are shown to people before they agree to the update.
 
+## 1.10.0
+
+- VidGrab-Setup.exe installs everything with one click, without Python or ffmpeg on the computer, and shows how to add the extension. It works over an older installation too.
+- The helper also starts for people whose user name has letters such as ğ or ş in it.
+- Saving a video as MP3 no longer deletes the MP4 of the same video in the same folder.
+- Removing one copy of VidGrab no longer switches off another copy on the same computer.
+
 ## 1.9.0
 
 - File type, in the menu, the popup and the settings: MP4, MKV (VLC turns the subtitles on automatically), or MP4 with hardcoded subtitles, which show in every player and on phones.
