@@ -66,7 +66,7 @@ const ACTIONS = {
 // The first one is written out, the others are icons.
 function actionsFor(j) {
   if (["pausing", "canceling"].includes(j.stage) && isActive(j)) return [];
-  if (isActive(j)) return ["merging", "converting", "subtitles"].includes(j.stage) ? ["cancel"] : ["pause", "cancel"];
+  if (isActive(j)) return ["merging", "converting", "subtitles", "sound"].includes(j.stage) ? ["cancel"] : ["pause", "cancel"];
   if (j.status === "paused") return ["resume", "cancel"];
   if (j.status === "done") return j.file ? ["open", "folder", "remove"] : ["remove"];
   return ["retry", "remove"];

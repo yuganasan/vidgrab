@@ -237,6 +237,10 @@ default MP3 bitrate, download folder, and finish notifications. Files go to
 
 ### Subtitles
 
+The setting starts out as "As in the player": what the player on the page has loaded
+goes into the MP4 without asking, also where it comes from a file of its own that
+yt-dlp does not know of. (YouTube's player does not count; choose a language there.)
+
 Where the site has them, the menu and the popup offer subtitles. They are put into
 the MP4 (as `mov_text`, which every common player reads), and next to it as an `.srt`
 file if you turn that on in the settings. The last choice is remembered for one-click

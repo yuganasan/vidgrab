@@ -17,6 +17,8 @@ function fillForm() {
   $("s-bitrate").value = String(settings.defaultAudioBitrate ?? 192);
   if (document.activeElement !== $("s-dir")) $("s-dir").value = settings.downloadDir || "";
   fillSubs($("s-subs"), preferredSubs(settings.subtitles), settings.subtitles);
+  $("s-subs").prepend(new Option("As in the player", "page"));
+  if (!settings.subtitles || settings.subtitles === "page") $("s-subs").value = "page";
   $("s-opacity").value = String(Math.round((settings.overlayOpacity ?? 0.45) * 100));
   showOpacity();
   $("pos-reset").disabled = !settings.pillPos;
@@ -31,7 +33,7 @@ function showOpacity() {
 for (const [id, key] of Object.entries(SWITCHES)) $(id).addEventListener("change", () => save({ [key]: $(id).checked }));
 $("s-quality").addEventListener("change", () => save({ defaultVideoQuality: $("s-quality").value === "best" ? "best" : Number($("s-quality").value) }));
 $("s-bitrate").addEventListener("change", () => save({ defaultAudioBitrate: Number($("s-bitrate").value) }));
-$("s-subs").addEventListener("change", () => save({ subtitles: $("s-subs").value || null }));
+$("s-subs").addEventListener("change", () => save({ subtitles: $("s-subs").value }));
 $("s-dir").addEventListener("change", () => save({ downloadDir: $("s-dir").value.trim() }));
 $("s-opacity").addEventListener("input", showOpacity);
 $("s-opacity").addEventListener("change", () => save({ overlayOpacity: Number($("s-opacity").value) / 100 }));

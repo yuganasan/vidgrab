@@ -2,6 +2,12 @@
 
 The lines under a version are shown to people before they agree to the update.
 
+## 1.8.1
+
+- Videos from sites that send the sound separately are no longer silent. You get the language that was playing.
+- Every video from such a stream is checked for sound. If there is none to be found, the downloads window says so.
+- Subtitles that the player shows are put into the MP4 by themselves. They can be turned off, or set to a language, in the settings.
+
 ## 1.8.0
 
 - New design for the popup, the downloads window, the settings and the menu on videos, dark and light.

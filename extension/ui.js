@@ -49,7 +49,7 @@ function stageWord(j) {
   if (j.waiting) return "Waiting";
   return {
     starting: "Reading the page", merging: "Joining video and audio", converting: "Converting to MP3",
-    subtitles: "Adding subtitles", updating: "Updating yt-dlp", pausing: "Pausing", canceling: "Canceling",
+    subtitles: "Adding subtitles", sound: "Adding the sound", updating: "Updating yt-dlp", pausing: "Pausing", canceling: "Canceling",
   }[j.stage] || "";
 }
 

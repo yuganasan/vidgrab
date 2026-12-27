@@ -76,7 +76,7 @@ $("go").addEventListener("click", async () => {
   const res = await send({
     type: "vg:downloadList", title: list.title, total: list.entries.length, incognito: list.incognito,
     entries: picked().map(({ url, item, id, title, thumbnail, index }) => ({ url, item, id, title, thumbnail, index })),
-    mode, quality: quality === "best" ? quality : Number(quality), subs: $("subs").value || null, outdir,
+    mode, quality: quality === "best" ? quality : Number(quality), subs: $("subs").value, outdir,
   });
   if (res && res.ok) { window.close(); return; }
   $("error").textContent = (res && res.error) || "Could not start.";

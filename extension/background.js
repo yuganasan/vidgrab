@@ -26,7 +26,8 @@ const DEFAULT_SETTINGS = {
   useBrowserSession: false,    // opt-in: hand the browser's cookies to the helper
   pillPos: null,               // {fx, fy} within the video, once dragged somewhere
   openManagerOnStart: false,
-  subtitles: null,             // "tr", "auto:tr" (automatic ones will do) or null: none
+  subtitles: null,             // null or "page": those the player shows. "off", or a language:
+                               // "tr", "auto:tr" (automatic ones will do)
   subtitleFiles: false,        // also save them as .srt next to the video
   autoUpdate: false,           // false: ask before installing anything
   lastPickedDir: "",           // where the one-off folder dialog starts
@@ -389,6 +390,8 @@ const sniffing = (fn) => (...args) => {
 
 const MANIFEST_RE = /\.(m3u8|mpd)(\?|#|$)/i;
 const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mov|m4a|mp3|aac|ogg|opus|flac|wav)(\?|#|$)/i;
+const SUBS_RE = /\.(vtt|srt|ass|ssa)(\?|#|$)/i;
+const MAX_SUBS_PER_TAB = 25;   // a live caption stream is hundreds of little files
 // HLS/DASH segments are noise - the manifest already describes them.
 const SEGMENT_RE = /\.(ts|m4s|cmfv|cmfa)(\?|#|$)|\/seg(ment)?[-_]?\d+|[?&]range=/i;
 // Some players fetch one file in pieces and name the piece in the address.
@@ -406,6 +409,7 @@ function isAd(url, page) {
 function classify(url, contentType, size) {
   if (MANIFEST_RE.test(url)) return "manifest";
   if (/mpegurl|dash\+xml/i.test(contentType)) return "manifest";
+  if (SUBS_RE.test(url) || /^(text\/vtt|application\/x-subrip|text\/x-ssa)/i.test(contentType)) return "subs";
   if (SEGMENT_RE.test(url) || /^(text\/html|video\/mp2t)/i.test(contentType)) return null;
   const isMediaType = /^(video|audio)\//i.test(contentType);
   if (!isMediaType && !MEDIA_EXT_RE.test(url)) return null;
@@ -445,6 +449,7 @@ function recordMedia(details) {
   if (piece || !Number.isFinite(size)) size = null;
   const kind = classify(url, contentType, size);
   if (!kind) return;
+  if (kind === "subs" && [...(sniffed.get(details.tabId) || new Map()).values()].filter((m) => m.kind === "subs").length >= MAX_SUBS_PER_TAB) return;
 
   let forTab = sniffed.get(details.tabId);
   if (!forTab) sniffed.set(details.tabId, forTab = new Map());
@@ -453,7 +458,7 @@ function recordMedia(details) {
   const add = (entry) => {
     const key = mediaKey(entry.url);
     if (forTab.has(key)) return;   // later sightings are usually range re-requests
-    forTab.set(key, { size: null, type: null, at: Date.now(), frameId: details.frameId, page,
+    forTab.set(key, { size: null, type: null, at: Date.now(), tabId: details.tabId, frameId: details.frameId, page,
                       ad: isAd(entry.url, page), ...entry });
   };
 
@@ -507,10 +512,18 @@ api.tabs.onRemoved.addListener(sniffing((tabId) => forgetTab(tabId)));
  * quality and the sound; the playlists it names are single pieces of it, and a
  * page requests those too. */
 
-async function readText(url) {
-  const res = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(4000) });
-  if (!res.ok) throw new Error(String(res.status));
-  return res.text();
+async function readText(url, m) {
+  try {
+    const res = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw new Error(String(res.status));
+    return await res.text();
+  } catch (e) {
+    // Many servers only answer the page the player is on. So ask from there.
+    if (!m || m.tabId == null || m.frameId == null) throw e;
+    const res = await api.tabs.sendMessage(m.tabId, { type: "vg:read", url }, { frameId: m.frameId });
+    if (!res || typeof res.text !== "string") throw e;
+    return res.text;
+  }
 }
 
 const hlsDuration = (text) => (/#EXT-X-ENDLIST/.test(text)
@@ -518,7 +531,14 @@ const hlsDuration = (text) => (/#EXT-X-ENDLIST/.test(text)
   : null);
 
 async function readManifest(m) {
-  const text = await readText(m.url);
+  const text = await readText(m.url, m);
+  if (m.kind === "subs") {
+    // The pictures above a seek bar come as such a file too.
+    m.cues = (text.match(/-->|^Dialogue:/gm) || []).length;
+    m.thumbs = /#xywh=|^\S+\.(jpe?g|png|webp)(\?\S*)?\s*$/im.test(text);
+    m.ext = /^\uFEFF?WEBVTT/.test(text) ? "vtt" : /^\[Script Info\]/m.test(text) ? "ass" : /-->/.test(text) ? "srt" : null;
+    return;
+  }
   const abs = (u) => { try { return new URL(u, m.url).href; } catch { return u; } };
   if (/<MPD[\s>]/.test(text)) {
     m.master = true;
@@ -531,12 +551,17 @@ async function readManifest(m) {
   if (!/#EXT-X-STREAM-INF/.test(text)) {
     m.duration = hlsDuration(text);
     m.captions = /^[^#\s].*\.(web)?vtt(\?|\s*$)/im.test(text);
+    if (m.captions) m.parts = [...text.matchAll(/^[^#\s].*$/gm)].map((x) => abs(x[0].trim()));
     return;
   }
   m.master = true;
   const variants = [...text.matchAll(/#EXT-X-STREAM-INF[^\n]*\n(?:#[^\n]*\n|\s*\n)*([^#\s][^\r\n]*)/g)].map((x) => abs(x[1].trim()));
   m.parts = [...variants, ...[...text.matchAll(/URI="([^"]+)"/g)].map((x) => abs(x[1]))];
-  if (variants[0]) m.duration = hlsDuration(await readText(variants[0]));
+  // What the captions in it are called.
+  const named = (line, key) => (line.match(new RegExp(`[:,]${key}="([^"]*)"`)) || [])[1] || null;
+  m.names = [...text.matchAll(/#EXT-X-MEDIA:[^\r\n]*TYPE=SUBTITLES[^\r\n]*/g)].map(([line]) => (
+    { url: abs(named(line, "URI") || ""), lang: named(line, "LANGUAGE"), name: named(line, "NAME") }));
+  if (variants[0]) m.duration = hlsDuration(await readText(variants[0], m));
 }
 
 const inspect = (m) => m.read || (m.read = readManifest(m).catch(() => {}));
@@ -548,6 +573,7 @@ async function sniffedFor(tabId, at = {}) {
   await sniffReady;
   let list = [...(sniffed.get(tabId) || new Map()).values()];
   await Promise.all(list.filter((m) => m.kind === "manifest" && !m.ad).map(inspect));
+  list = list.filter((m) => m.kind !== "subs");
 
   const parts = new Set(list.flatMap((m) => m.parts || []));
   list = list.filter((m) => !m.captions && !(parts.has(m.url) && !m.master));
@@ -586,6 +612,85 @@ async function sniffedFor(tabId, at = {}) {
   }));
 }
 
+/* What the player loads besides the picture. A playlist does not say which of
+ * its sound tracks is the one playing, and many players fetch the subtitles
+ * from somewhere else altogether.
+ * at.tracks: what the page's <video> says it has, see videoTracks(). */
+async function playedBy(tabId, at = {}) {
+  await sniffReady;
+  const all = [...(sniffed.get(tabId) || new Map()).values()].filter((m) => !m.ad && m.at >= (pageSince.get(tabId) || 0));
+  await Promise.all(all.filter((m) => m.kind === "manifest" || m.kind === "subs").map(inspect));
+  const parts = new Set(all.flatMap((m) => m.parts || []));
+  const names = new Map(all.flatMap((m) => m.names || []).map((n) => [n.url, n]));
+  const heard = all.filter((m) => m.kind === "manifest" && !m.master && !m.captions).map((m) => m.url);
+
+  let loaded = all.filter((m) => m.captions || (m.kind === "subs" && !parts.has(m.url) && !m.thumbs && m.cues !== 0 &&
+    !/thumb|sprite|storyboard/i.test(m.url)));
+  const near = loaded.filter((m) => m.frameId === at.frameId);
+  if (near.length) loaded = near;
+
+  const listed = (Array.isArray(at.tracks) ? at.tracks : []).filter((t) => t && typeof t === "object").slice(0, 40);
+  const said = new Map(listed.filter((t) => t.url).map((t) => [t.url, t]));
+  const shown = listed.find((t) => t.on);
+  const tracks = loaded.map((m) => {
+    const known = said.get(m.url) || names.get(m.url) || {};
+    return { url: m.url, kind: m.kind, ext: m.ext || (m.url.match(SUBS_RE) || [])[1]?.toLowerCase() || "vtt", referer: m.page,
+             lang: languageIn(known.lang) || languageIn(known.name) || languageIn(fileName(m.url)), name: known.name || null,
+             loaded: true, cues: m.cues || 0, on: !!known.on, at: m.at };
+  });
+  // One file, and the player says what it shows.
+  if (tracks.length === 1 && !tracks[0].lang && shown) {
+    tracks[0].lang = languageIn(shown.lang) || languageIn(shown.name);
+    tracks[0].name = shown.name || null;
+  }
+  const mine = navigator.languages.map((l) => l.split("-")[0]);
+  const showing = shown && (languageIn(shown.lang) || languageIn(shown.name));
+  const rank = (t) => [!t.on, !(showing && t.lang === showing), mine.includes(t.lang) ? mine.indexOf(t.lang) : 99,
+                       t.lang !== "en", -t.cues, -t.at].map(Number);
+  tracks.sort((a, b) => {
+    const x = rank(a), y = rank(b), i = x.findIndex((v, n) => v !== y[n]);
+    return i < 0 ? 0 : x[i] - y[i];
+  });
+  // No file was seen, but the player holds the text itself.
+  if (!tracks.length && shown && shown.text) {
+    tracks.push({ text: String(shown.text), lang: languageIn(shown.lang) || languageIn(shown.name), name: shown.name || null, loaded: true });
+  }
+  for (const t of listed) {   // there, but not switched on
+    if (/^https?:/.test(t.url || "") && !tracks.some((x) => x.url === t.url)) {
+      tracks.push({ url: t.url, ext: (t.url.match(SUBS_RE) || [])[1]?.toLowerCase() || "vtt", referer: at.page || null,
+                    lang: languageIn(t.lang) || languageIn(t.name), name: t.name || null, loaded: !!t.on });
+    }
+  }
+  return { heard, tracks: tracks.map(({ cues, on, at: _, ...t }) => t) };
+}
+
+const fileName = (url) => { try { return decodeURIComponent(new URL(url).pathname.split("/").pop()).replace(/\.\w+$/, ""); } catch { return ""; } };
+
+/* "tr" for "tr-TR", "tur-2", "Turkish", "Türkçe (CC)". Two letters only count
+ * at the end or alone: "it" and "no" are words. */
+let languageNames = null;
+function languageIn(text) {
+  if (!text) return null;
+  if (!languageNames) {
+    languageNames = new Map(Object.entries({ eng: "en", tur: "tr", ger: "de", deu: "de", fre: "fr", fra: "fr", spa: "es", ita: "it",
+      por: "pt", rus: "ru", ara: "ar", jpn: "ja", kor: "ko", chi: "zh", zho: "zh", dut: "nl", nld: "nl", pol: "pl", ukr: "uk", vie: "vi",
+      ind: "id", tha: "th", hin: "hi", swe: "sv", nor: "no", dan: "da", fin: "fi", gre: "el", ell: "el", heb: "he", rum: "ro", ron: "ro",
+      hun: "hu", cze: "cs", ces: "cs", bul: "bg", per: "fa", fas: "fa", may: "ms", msa: "ms", srp: "sr", hrv: "hr", slk: "sk", cat: "ca",
+      aze: "az" }));
+    const plain = (s) => s.toLowerCase().normalize("NFC");
+    for (const code of new Set(languageNames.values())) {
+      for (const reader of ["en", code]) {
+        try { languageNames.set(plain(new Intl.DisplayNames([reader], { type: "language" }).of(code)), code); } catch { /* unknown here */ }
+      }
+    }
+  }
+  const words = String(text).toLowerCase().normalize("NFC").split(/[^\p{L}\p{M}]+/u).filter(Boolean);
+  for (const w of words) if (w.length > 2 && languageNames.has(w)) return languageNames.get(w);
+  const codes = new Set(languageNames.values());
+  if (codes.has(words[0]) && /^[a-z]{2}([-_][a-z0-9]+)*$/i.test(text)) return words[0];
+  return codes.has(words[words.length - 1]) ? words[words.length - 1] : null;
+}
+
 /* Which video a message is about. The pill sends from the video's own frame;
  * the popup passes on what "vg:pageTarget" told it. */
 async function videoContext(msg, sender) {
@@ -601,6 +706,7 @@ async function videoContext(msg, sender) {
     page: frameId && tab ? tab.url : null,
     pageTitle: tab ? tab.title : null,
     incognito: !!(tab && tab.incognito),
+    played: tabId == null ? null : await playedBy(tabId, { frameId, tracks: msg.tracks, page: msg.referer }).catch(() => null),
     // For the helper: what to try when the address itself gets it nowhere.
     streams: [...usable.filter((m) => m.kind !== "audio").slice(0, 3), ...usable.filter((m) => m.kind === "audio").slice(0, 1)]
       .map((m) => ({ url: m.url, kind: m.kind, referer: m.page || msg.referer || null, sure: m.direct || m.kind === "manifest" })),
@@ -623,8 +729,8 @@ async function pageTarget(tabId) {
   const best = reports.filter((r) => r.area && !(r.direct && isAd(r.direct, r.referer)))
     .sort((a, b) => b.area - a.area)[0];
   if (!best) return { url: tab.url, referer: tab.url, frameId: 0 };
-  const { url, referer, direct, duration, drm, frameId } = best;
-  return { url, referer, direct, duration, drm, frameId };
+  const { url, referer, direct, duration, drm, frameId, tracks } = best;
+  return { url, referer, direct, duration, drm, frameId, tracks };
 }
 
 /* ------------------------------------------------------------------ *
@@ -660,7 +766,8 @@ function saveJobs() {
 
 function saveJobsNow() {
   clearTimeout(saveTimer);
-  return api.storage.local.set({ jobs: recentJobs().filter((j) => !j.incognito) }).catch(() => {});
+  return api.storage.local.set({ jobs: recentJobs().filter((j) => !j.incognito)
+    .map((j) => (j.status === "done" ? { ...j, played: null } : j)) }).catch(() => {});
 }
 
 // Newest first. Unfinished ones are never dropped, however long the list.
@@ -770,13 +877,13 @@ async function cookiesFor(urls) {
   return [...found.values()];
 }
 
-async function cmdProbe({ url, force, referer }, { page, pageTitle, streams, incognito }) {
+async function cmdProbe({ url, force, referer }, { page, pageTitle, streams, played, incognito }) {
   const key = `${url}|${(await getSettings()).useBrowserSession ? "s" : "-"}`;
   const hit = probeCache.get(key);
   if (hit && !force && Date.now() - hit.at < PROBE_TTL_MS) {
     return { ok: true, info: hit.data, cached: true };
   }
-  const ask = async () => rpc("probe", { private: !!incognito, url, page, pageTitle, streams, ...(await sessionOpts(referer, [url, page], incognito)) }, 180000);
+  const ask = async () => rpc("probe", { private: !!incognito, url, page, pageTitle, streams, played, ...(await sessionOpts(referer, [url, page], incognito)) }, 180000);
   let res;
   try {
     res = await ask();
@@ -789,7 +896,7 @@ async function cmdProbe({ url, force, referer }, { page, pageTitle, streams, inc
   return { ok: true, info: res.info };
 }
 
-async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outdir, incognito, page, pageTitle, streams, stream, subs }) {
+async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outdir, incognito, page, pageTitle, streams, played, stream, subs }) {
   const s = await getSettings();
   const jobId = `j${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const job = {
@@ -798,8 +905,8 @@ async function cmdDownload({ url, mode, quality, tabId, referer, titleHint, outd
     stage: "starting", file: null, error: null, startedAt: Date.now(),
     // Fixed now, so a resumed download goes back to the same folder.
     outdir: outdir || s.downloadDir || null,
-    subs: mode === "mp3" ? null : validSubs(subs === undefined ? s.subtitles : subs), srt: s.subtitleFiles === true,
-    referer, titleHint, page, pageTitle, streams, stream, retried: false, stopping: null, temps: [], incognito: !!incognito,
+    subs: mode === "mp3" ? null : wantedSubs(subs === undefined ? s.subtitles : subs), srt: s.subtitleFiles === true,
+    referer, titleHint, page, pageTitle, streams, played, stream, retried: false, stopping: null, temps: [], incognito: !!incognito,
   };
   jobs.set(jobId, job);
   broadcastJob(job);
@@ -818,7 +925,7 @@ async function startJob(job) {
         folder: job.list.folder, number: job.list.number, item: job.item, known: job.known,
         wait: job.list.pause ? 2 + Math.random() * 4 : 0,
       }),
-      page: job.page, pageTitle: job.pageTitle, streams: job.streams, stream: job.stream,
+      page: job.page, pageTitle: job.pageTitle, streams: job.streams, played: job.played, stream: job.stream,
       ...(await sessionOpts(job.referer, [url, job.page], job.incognito)),
     }, 30000);
   } catch (e) {
@@ -900,6 +1007,7 @@ const LIST_PARALLEL = 2;
 const listPages = new Map();   // id in the window's address -> what it is to show
 
 const validSubs = (value) => (/^(auto:)?[\w-]{1,30}$/.test(value || "") ? value : null);
+const wantedSubs = (value) => { const v = validSubs(value) || "page"; return v === "off" ? null : v; };
 const inList = (id) => [...jobs.values()].filter((j) => j.list && j.list.id === id);
 
 function pumpLists() {
@@ -1006,7 +1114,7 @@ async function cmdDownloadList({ title, entries, total, mode, quality, subs, out
       title: e.title, thumbnail: e.thumbnail || null, status: "queued", stage: "waiting", waiting: true,
       percent: 0, speed: null, eta: null, file: null, error: null,
       startedAt: at - i,   // newest first, so the first of the list ends up on top
-      outdir: outdir || s.downloadDir || null, subs: mode === "mp3" ? null : validSubs(subs), srt: s.subtitleFiles === true,
+      outdir: outdir || s.downloadDir || null, subs: mode === "mp3" ? null : wantedSubs(subs || "off"), srt: s.subtitleFiles === true,
       list: { id, title, at, folder: title, index: e.index, number: String(e.index).padStart(digits, "0"), size: entries.length, pause: i >= LIST_PARALLEL },
       retried: false, stopping: null, temps: [], incognito: !!incognito,
     });
@@ -1146,7 +1254,7 @@ function route(msg, sender) {
 
     case "vg:download":
       // What was picked in a menu is also what one click gives from then on.
-      if (msg.subs !== undefined) setSettings({ subtitles: validSubs(msg.subs) });
+      if (msg.subs !== undefined && msg.keepSubs) setSettings({ subtitles: validSubs(msg.subs) });
       return videoContext(msg, sender).then((ctx) => cmdDownload({
         url: msg.url,
         mode: msg.mode === "mp3" ? "mp3" : "mp4",
@@ -1155,7 +1263,7 @@ function route(msg, sender) {
         referer: (ctx.picked && ctx.picked.page) || msg.referer,
         titleHint: ctx.picked ? ctx.pageTitle : null,
         stream: ctx.picked ? ctx.picked.kind : null,
-        page: ctx.page, pageTitle: ctx.pageTitle, streams: ctx.streams,
+        page: ctx.page, pageTitle: ctx.pageTitle, streams: ctx.streams, played: ctx.played,
         outdir: msg.outdir, subs: msg.subs,
         incognito: sender.tab ? sender.tab.incognito : msg.incognito,
         tabId: ctx.tabId,

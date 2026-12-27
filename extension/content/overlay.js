@@ -117,6 +117,29 @@
     return null;
   }
 
+  // The subtitles the <video> itself knows of. Of the one that is on, also the
+  // text: some players make it up from a file of their own format.
+  function videoTracks(video) {
+    const out = [...video.querySelectorAll("track")]
+      .filter((t) => /^(subtitles|captions)$/.test(t.kind) && /^https?:/.test(t.src))
+      .map((t) => ({ url: t.src, lang: t.srclang, name: t.label, on: t.track.mode === "showing" }));
+    // "hidden": the player draws them itself.
+    const live = [...video.textTracks].filter((t) => t.mode !== "disabled" && /^(subtitles|captions)$/.test(t.kind));
+    const drawn = live.filter((t) => t.cues && t.cues.length);
+    const shown = live.find((t) => t.mode === "showing") || (drawn.length === 1 ? drawn[0] : null);
+    if (shown && !out.some((t) => t.on)) out.push({ lang: shown.language, name: shown.label, on: true, text: cueText(video, shown) });
+    return out.slice(0, 40);
+  }
+
+  function cueText(video, track) {
+    const cues = [...(track.cues || [])].filter((c) => c.text && isFinite(c.endTime));
+    // Loaded bit by bit, it would end where the viewer is.
+    if (!cues.length || !(cues[cues.length - 1].endTime > video.duration * 0.7)) return null;
+    const time = (s) => new Date(Math.max(0, s) * 1000).toISOString().slice(11, 23);
+    const text = cues.map((c) => `${time(c.startTime)} --> ${time(c.endTime)}\n${c.text.replace(/\n\s*\n/g, "\n")}\n`).join("\n");
+    return text.length < 600000 ? `WEBVTT\n\n${text}` : null;
+  }
+
   function abs(href) {
     try { return new URL(href, location.href).href; } catch { return null; }
   }
@@ -838,6 +861,7 @@
   }
 
   function langName(track) {
+    if (/^und(-|$)/.test(track.lang)) return track.name || "As in the player";
     const code = track.lang.replace("auto:", "");
     let name = track.name;
     try { name = new Intl.DisplayNames(["en"], { type: "language" }).of(code) || name; } catch { /* a code of the site's own */ }
@@ -847,7 +871,10 @@
   // The track that a remembered choice comes down to on this video.
   function subTrack(tracks) {
     const want = subs === undefined ? settings.subtitles : subs;
-    if (!want) return null;
+    if (want === "off") return null;
+    if (!want || want === "page") {
+      return tracks.filter((t) => t.page != null).sort((a, b) => a.page - b.page)[0] || null;
+    }
     const base = (l) => l.replace("auto:", "").split(/[-_]/)[0].toLowerCase();
     return tracks.find((t) => t.lang === want) ||
       tracks.find((t) => base(t.lang) === base(want) && (!t.auto || want.startsWith("auto:"))) || null;
@@ -878,12 +905,12 @@
     };
     line("‹ Back", false, () => renderPanel("ready", data));
     const pick = (value) => () => { subs = value; renderPanel("ready", data); };
-    line("Off", !now, pick(null));
+    line("Off", !now, pick("off"));
     // Languages the reader knows come first; TED has fifty.
     const mine = navigator.languages.map((l) => l.split("-")[0]);
     const rank = (t) => { const i = mine.indexOf(t.lang.replace("auto:", "").split("-")[0]); return i < 0 ? 99 : i; };
     for (const t of [...data.info.subtitles].sort((a, b) => rank(a) - rank(b) || langName(a).localeCompare(langName(b)))) {
-      line(langName(t), t === now, pick(t.lang));
+      line(langName(t), t === now, pick(/^und(-|$)/.test(t.lang) ? "page" : t.lang));
     }
     panel.scrollTop = 0;
   }
@@ -1053,6 +1080,7 @@
       referer: pageUrl(),
       direct: target ? directSrc(target) : null,
       duration: target && isFinite(target.duration) ? target.duration : null,
+      tracks: target ? videoTracks(target) : [],
     };
   }
 
@@ -1120,7 +1148,7 @@
       url: urlOverride || targetUrl,
       ...videoFacts(),
       mode, quality, outdir,
-      ...(subtitles !== undefined && { subs: subtitles }),
+      ...(subtitles !== undefined && { subs: subtitles, keepSubs: true }),
     });
     if (!res || !res.ok) {
       activeJob = null;
@@ -1144,11 +1172,25 @@
     send({
       type: "vg:frameReport", nonce, area: area(v), url: resolveUrl(v), referer: pageUrl(),
       direct: directSrc(v), duration: isFinite(v.duration) ? v.duration : null, drm: !!v.mediaKeys,
+      tracks: videoTracks(v),
     });
+  }
+
+  // A playlist or subtitle file that the server only gives to this page.
+  // Firefox: content.fetch is the page's own, with its Referer.
+  async function readForPlayer(url) {
+    try {
+      const get = typeof content !== "undefined" && content.fetch ? content.fetch.bind(content) : fetch;
+      const res = await get(url, { signal: AbortSignal.timeout(4000) });
+      if (!res.ok || Number(res.headers.get("content-length")) > 5e6) return { text: null };
+      const text = await res.text();
+      return { text: text.length < 5e6 ? text : null };
+    } catch { return { text: null }; }
   }
 
   api.runtime.onMessage.addListener((msg) => {
     if (!msg) return;
+    if (msg.type === "vg:read") return readForPlayer(msg.url);
     if (msg.type === "vg:frameTarget") { reportTarget(msg.nonce); return; }
     if (msg.type === "vg:settings" && msg.settings) {
       settings = { ...settings, ...msg.settings };

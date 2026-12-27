@@ -11,6 +11,7 @@ let info = null;
 let sniffedMedia = null;   // set when the site has no yt-dlp extractor
 let mode = "mp4";
 let choice = "best";
+let subsPicked = false;    // by hand; only then is it what every download gets
 
 async function boot() {
   settings = (await send({ type: "vg:settings.get" })).settings || {};
@@ -175,6 +176,7 @@ function setMode(next) {
   renderList();
 }
 
+els.subs.addEventListener("change", () => { subsPicked = true; });
 els.modeMp4.addEventListener("click", () => setMode("mp4"));
 els.modeMp3.addEventListener("click", () => setMode("mp3"));
 
@@ -195,7 +197,7 @@ els.go.addEventListener("click", async () => {
     ...target,
     type: "vg:download",
     url, mode, quality,
-    ...(!els.subsField.hidden && { subs: els.subs.value || null }),
+    ...(!els.subsField.hidden && { subs: els.subs.value, keepSubs: subsPicked }),
     incognito: tab ? tab.incognito : false,
   });
   els.go.disabled = false;
